@@ -1,6 +1,6 @@
 EE_BIN = browser.elf
 IRX = dev9 netman smap usbd kbd
-EE_OBJS = main.o $(IRX:%=%_irx.o)
+EE_OBJS = main.o duktape.o $(IRX:%=%_irx.o)
 EE_LIBS = -ldebug -lkbd -lpad -lpatches -lwolfssl -ldma -lnetman -lps2ip -lm
 EE_INCS += -I$(PS2SDK)/ports/include
 EE_LDFLAGS += -L$(PS2SDK)/ports/lib

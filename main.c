@@ -22,6 +22,7 @@
 #include <audsrv.h>
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_NO_STDIO
+#define STBI_MAX_DIMENSIONS 2048
 #define STBI_NO_HDR
 #define STBI_NO_LINEAR
 #define STBI_NO_THREAD_LOCALS
@@ -86,7 +87,7 @@ static char *findi(char *s, const char *find) {
 #define TEXT  (256*1024)
 #define IW 160
 #define IH 120
-#define IMG_RAM (8 * 1024 * 1024)
+#define IMG_RAM (6 * 1024 * 1024)
 
 #define WHITE 0xFFFFFF
 #define BLACK 0x101010
@@ -128,6 +129,7 @@ static void clear_media(void) {
 }
 
 static int add_image_slot(const char *url) {
+    if (nimgs >= 64) return 0;
     if (nimgs >= imgs_cap) {
         int new_cap = imgs_cap ? imgs_cap * 2 : 16;
         char (*new_imgs)[URL] = realloc(imgs, new_cap * sizeof(*imgs));
@@ -400,12 +402,44 @@ static duk_ret_t js_doc_write(duk_context *dc) {
     return 0;
 }
 
+#define JS_RAM (4 * 1024 * 1024)
+static size_t js_used;
+
+static void *js_alloc(void *u, duk_size_t n) {
+    (void)u;
+    if (!n || n > JS_RAM || js_used + n > JS_RAM) return NULL;
+    char *p = malloc(n + 16);
+    if (!p) return NULL;
+    *(size_t *)p = n;
+    js_used += n;
+    return p + 16;
+}
+
+static void js_free(void *u, void *ptr) {
+    (void)u;
+    if (!ptr) return;
+    char *p = (char *)ptr - 16;
+    js_used -= *(size_t *)p;
+    free(p);
+}
+
+static void *js_realloc(void *u, void *ptr, duk_size_t n) {
+    if (!ptr) return js_alloc(u, n);
+    if (!n) { js_free(u, ptr); return NULL; }
+    size_t old = *(size_t *)((char *)ptr - 16);
+    void *q = js_alloc(u, n);
+    if (!q) return NULL;
+    memcpy(q, ptr, old < n ? old : n);
+    js_free(u, ptr);
+    return q;
+}
+
 static void js_reset(void) {
     if (js_ctx) {
         duk_destroy_heap(js_ctx);
         js_ctx = NULL;
     }
-    js_ctx = duk_create_heap_default();
+    js_ctx = duk_create_heap(js_alloc, js_realloc, js_free, NULL, NULL);
     if (!js_ctx) return;
 
     /* alert() */
@@ -847,7 +881,7 @@ static void load(void) {
         char *js_body = fetch();
         strcpy(cur, old);
         if (stop_loading) { status("Stopped"); return; }
-        if (js_body) js_eval(js_body);
+        if (js_body && blen < 256 * 1024) js_eval(js_body);
     }
     int used = 0, skipped = 0;
     for (int i = 0; i < nimgs; i++) {
@@ -858,7 +892,9 @@ static void load(void) {
         unsigned char *b = (unsigned char *)fetch(), *p;
         strcpy(cur, old);
         if (stop_loading) { status("Stopped"); return; }
-        if (!b || !thumbs || !thumbs[i] || !(p = stbi_load_from_memory(b, blen, &w, &h, &c, 4))) continue;
+        if (!b || !thumbs || !thumbs[i] || !stbi_info_from_memory(b, blen, &w, &h, &c)) continue;
+        if ((long long)w * h > 1200000) { skipped++; continue; }
+        if (!(p = stbi_load_from_memory(b, blen, &w, &h, &c, 4))) { skipped++; continue; }
         /* real size; only shrink if wider than the screen */
         int tw = w, th = h;
         if (tw > WIDTH) { tw = WIDTH; th = h * WIDTH / w; }

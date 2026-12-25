@@ -40,7 +40,9 @@
 #include "dr_flac.h"
 #define STB_VORBIS_NO_STDIO
 #define STB_VORBIS_NO_PUSHDATA_API
+#define get_bits vorbis_get_bits   /* minimp3 has its own get_bits */
 #include "stb_vorbis.c"
+#undef get_bits
 #undef L
 #undef C
 #undef R

@@ -18,12 +18,12 @@
 #include <libpad.h>
 #include <stdarg.h>
 #include "font8x8_basic.h"
+#include "duktape.h"
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_NO_STDIO
 #define STBI_NO_HDR
 #define STBI_NO_LINEAR
 #define STBI_NO_THREAD_LOCALS
-#define STBI_MAX_DIMENSIONS 1024
 #include "stb_image.h"
 #include <wolfssl/options.h>
 #include <wolfssl/ssl.h>
@@ -32,14 +32,21 @@
 IRX(dev9_irx) IRX(netman_irx) IRX(smap_irx) IRX(usbd_irx) IRX(kbd_irx)
 #define LOAD(n) SifExecModuleBuffer(n, size_##n, 0, NULL, NULL)
 
-#define PAGE_MAX (192*1024)
-#define LINKS 200
+#define PAGE_MAX (2*1024*1024)
+#define LINKS 500
 #define URL 512
 static char page[PAGE_MAX + 1], links[LINKS][URL], cur[URL], hist[16][URL];
 static int nlinks, nhist;
-static char imgs[8][URL];
-static int nimgs, blen;
+static int blen;
 static u64 pkt[12 + 640 * 64 / 2] __attribute__((aligned(64)));
+
+/* Dynamic image list (no fixed 8-image limit) */
+static char (*imgs)[URL] = NULL;
+static int nimgs = 0, imgs_cap = 0;
+
+/* Dynamic external script queue */
+static char (*ext_scripts)[URL] = NULL;
+static int nscripts = 0, scripts_cap = 0;
 
 /* case-insensitive strstr */
 static char *findi(char *s, const char *find) {
@@ -55,8 +62,8 @@ static char *findi(char *s, const char *find) {
 #define TOP 48
 #define BOT 416
 #define WIDTH 592
-#define ITEMS 8000
-#define TEXT  (128*1024)
+#define ITEMS 16000
+#define TEXT  (256*1024)
 #define IW 160
 #define IH 120
 
@@ -72,7 +79,69 @@ static Item items[ITEMS];
 static char text[TEXT];
 static int nitems, ntext, scroll, px = 320, py = 224, editing;
 static char addr[URL], msg[80];
-static u32 fb[W * H], thumbs[8][IW * IH];
+static u32 fb[W * H];
+static u32 **thumbs = NULL;
+static int thumbs_cap = 0;
+
+static void clear_media(void) {
+    if (thumbs) {
+        for (int i = 0; i < thumbs_cap; i++) {
+            if (thumbs[i]) free(thumbs[i]);
+        }
+        free(thumbs);
+        thumbs = NULL;
+        thumbs_cap = 0;
+    }
+    if (imgs) {
+        free(imgs);
+        imgs = NULL;
+        imgs_cap = 0;
+    }
+    nimgs = 0;
+    if (ext_scripts) {
+        free(ext_scripts);
+        ext_scripts = NULL;
+        scripts_cap = 0;
+    }
+    nscripts = 0;
+}
+
+static int add_image_slot(const char *url) {
+    if (nimgs >= imgs_cap) {
+        int new_cap = imgs_cap ? imgs_cap * 2 : 16;
+        char (*new_imgs)[URL] = realloc(imgs, new_cap * sizeof(*imgs));
+        if (!new_imgs) return 0;
+        imgs = new_imgs;
+        imgs_cap = new_cap;
+    }
+    if (nimgs >= thumbs_cap) {
+        int new_cap = thumbs_cap ? thumbs_cap * 2 : 16;
+        u32 **new_thumbs = realloc(thumbs, new_cap * sizeof(*thumbs));
+        if (!new_thumbs) return 0;
+        for (int i = thumbs_cap; i < new_cap; i++) new_thumbs[i] = NULL;
+        thumbs = new_thumbs;
+        thumbs_cap = new_cap;
+    }
+    u32 *buf = malloc(IW * IH * sizeof(u32));
+    if (!buf) return 0;
+    memset(buf, 0xEE, IW * IH * sizeof(u32));
+    thumbs[nimgs] = buf;
+    snprintf(imgs[nimgs], URL, "%s", url);
+    nimgs++;
+    return nimgs;
+}
+
+static void add_script_url(const char *url) {
+    if (nscripts >= scripts_cap) {
+        int new_cap = scripts_cap ? scripts_cap * 2 : 16;
+        char (*new_scripts)[URL] = realloc(ext_scripts, new_cap * sizeof(*ext_scripts));
+        if (!new_scripts) return;
+        ext_scripts = new_scripts;
+        scripts_cap = new_cap;
+    }
+    snprintf(ext_scripts[nscripts], URL, "%s", url);
+    nscripts++;
+}
 
 static void rect(int x, int y, int w, int h, u32 c) {
     for (int j = y < 0 ? 0 : y; j < y + h && j < H; j++)
@@ -97,9 +166,12 @@ static void paint(void) {
         int y = TOP + it->y - scroll;
         if (y >= BOT || y + IH < TOP) continue;
         if (it->img) {
-            for (int j = 0; j < IH; j++)
-                if (y + j >= TOP && y + j < BOT)
-                    memcpy(&fb[(y + j) * W + 24 + it->x], &thumbs[it->img - 1][j * IW], IW * 4);
+            int idx = it->img - 1;
+            if (thumbs && idx >= 0 && idx < thumbs_cap && thumbs[idx]) {
+                for (int j = 0; j < IH; j++)
+                    if (y + j >= TOP && y + j < BOT)
+                        memcpy(&fb[(y + j) * W + 24 + it->x], &thumbs[idx][j * IW], IW * 4);
+            }
             continue;
         }
         const char *s = text + it->text;
@@ -234,6 +306,90 @@ static void endline(int space) {
     gap = 0;
 }
 
+/* ---- JavaScript (Duktape) ---- */
+static duk_context *js_ctx = NULL;
+
+static duk_ret_t js_alert(duk_context *dc) {
+    const char *s = duk_safe_to_string(dc, 0);
+    status("JS: %s", s);
+    return 0;
+}
+
+static duk_ret_t js_console_log(duk_context *dc) {
+    int n = duk_get_top(dc);
+    char buf[80];
+    buf[0] = 0;
+    for (int i = 0; i < n; i++) {
+        size_t len = strlen(buf);
+        snprintf(buf + len, sizeof(buf) - len, "%s%s", i ? " " : "", duk_safe_to_string(dc, i));
+    }
+    status("LOG: %s", buf);
+    return 0;
+}
+
+static duk_ret_t js_doc_write(duk_context *dc) {
+    int n = duk_get_top(dc);
+    char w[72];
+    for (int i = 0; i < n; i++) {
+        const char *s = duk_safe_to_string(dc, i);
+        int k = 0;
+        color = BLACK;
+        for (; *s; s++) {
+            if (*s == '\n') {
+                w[k] = 0; word(w); k = 0;
+                endline(0);
+            } else if (isspace((unsigned char)*s)) {
+                w[k] = 0; word(w); k = 0;
+                gap = 1;
+            } else {
+                w[k++] = *s;
+                if (k == 70) { w[k] = 0; word(w); k = 0; }
+            }
+        }
+        if (k) { w[k] = 0; word(w); }
+    }
+    return 0;
+}
+
+static void js_reset(void) {
+    if (js_ctx) {
+        duk_destroy_heap(js_ctx);
+        js_ctx = NULL;
+    }
+    js_ctx = duk_create_heap_default();
+    if (!js_ctx) return;
+
+    /* alert() */
+    duk_push_c_function(js_ctx, js_alert, 1);
+    duk_put_global_string(js_ctx, "alert");
+
+    /* console.log() */
+    duk_push_object(js_ctx);
+    duk_push_c_function(js_ctx, js_console_log, DUK_VARARGS);
+    duk_put_prop_string(js_ctx, -2, "log");
+    duk_put_global_string(js_ctx, "console");
+
+    /* document.write() / document.writeln() */
+    duk_push_object(js_ctx);
+    duk_push_c_function(js_ctx, js_doc_write, DUK_VARARGS);
+    duk_put_prop_string(js_ctx, -2, "write");
+    duk_push_c_function(js_ctx, js_doc_write, DUK_VARARGS);
+    duk_put_prop_string(js_ctx, -2, "writeln");
+    duk_put_global_string(js_ctx, "document");
+
+    /* window -> global */
+    duk_push_global_object(js_ctx);
+    duk_put_global_string(js_ctx, "window");
+}
+
+static void js_eval(const char *code) {
+    if (!js_ctx || !code || !code[0]) return;
+    if (duk_peval_string(js_ctx, code) != 0) {
+        /* ignore minor script errors so the page continues rendering */
+    }
+    duk_pop(js_ctx);
+}
+
 /* one character (entity or UTF-8) as a number; moves *s past it */
 static unsigned decode(const char **s) {
     static const struct { const char *name; unsigned cp; } ent[] = {
@@ -323,15 +479,16 @@ static int in(const char *name, const char *list) {
 }
 
 static void render(char *s) {
-    char w[72], tag[1024], name[12], val[URL];
+    char w[72], tag[1024], name[12], val[URL], abs_url[URL];
     int n = 0, pre = 0, link = 0, bold = 0, head = 0, depth = 0, cell = 0;
     int list[8] = {0};   /* 0 = bullets, else next number */
-    nlinks = nimgs = col = gap = 0;
+    clear_media();
+    nlinks = col = gap = 0;
     nitems = ntext = docy = 0;
     lineh = 18;
-    memset(thumbs, 0xEE, sizeof(thumbs));
     blank = 1;
     color = BLACK;
+    js_reset();
 #define FLUSH() do { w[n] = 0; word(w); n = 0; } while (0)
     while (*s) {
         if (*s == '<' && (isalpha((unsigned char)s[1]) || s[1] == '/' || s[1] == '!' || s[1] == '?')) {
@@ -353,7 +510,22 @@ static void render(char *s) {
             if (!i) continue;
             FLUSH();
 
-            if (!close && in(name, " script style svg template iframe ")) {
+            if (!close && !strcmp(name, "script")) {
+                if (attr(tag, "src", val, URL) && val[0]) {
+                    resolve(val, abs_url);
+                    add_script_url(abs_url);
+                }
+                if (t && tag[t - 1] == '/') continue;
+                char *e = findi(s, "</script");
+                if (!e) break;
+                if (!attr(tag, "src", val, URL)) {
+                    char saved = *e;
+                    *e = 0;
+                    js_eval(s);
+                    *e = saved;
+                }
+                s = e;
+            } else if (!close && in(name, " style svg template iframe ")) {
                 if (t && tag[t - 1] == '/') continue;
                 char end[16];
                 snprintf(end, sizeof(end), "</%s", name);
@@ -375,14 +547,17 @@ static void render(char *s) {
                     link = 1;
                 }
             } else if (!strcmp(name, "img")) {
-                if (nimgs < 8 && attr(tag, "src", val, URL) && strncmp(val, "data:", 5)) {
-                    resolve(val, imgs[nimgs++]);
-                    endline(0);
-                    Item *it = add();
-                    if (it) { it->img = nimgs; it->link = link ? nlinks : 0; }
-                    lineh = IH + 4;
-                    blank = 0;
-                    newline();
+                if (attr(tag, "src", val, URL) && strncmp(val, "data:", 5)) {
+                    resolve(val, abs_url);
+                    int slot = add_image_slot(abs_url);
+                    if (slot) {
+                        endline(0);
+                        Item *it = add();
+                        if (it) { it->img = slot; it->link = link ? nlinks : 0; }
+                        lineh = IH + 4;
+                        blank = 0;
+                        newline();
+                    }
                 } else if (attr(tag, "alt", val, 60) && val[0]) {
                     color = link ? LINKC : BLACK;
                     word(val);
@@ -554,13 +729,20 @@ static void load(void) {
     scroll = 0;
     render(body);
     strcpy(old, cur);
-    status("Loading pictures...");
+    for (int i = 0; i < nscripts; i++) {
+        strcpy(cur, ext_scripts[i]);
+        status("Script %d/%d...", i + 1, nscripts);
+        char *js_body = fetch();
+        strcpy(cur, old);
+        if (js_body) js_eval(js_body);
+    }
     for (int i = 0; i < nimgs; i++) {
         int w, h, c;
         strcpy(cur, imgs[i]);
+        status("Picture %d/%d...", i + 1, nimgs);
         unsigned char *b = (unsigned char *)fetch(), *p;
         strcpy(cur, old);
-        if (!b || !(p = stbi_load_from_memory(b, blen, &w, &h, &c, 4))) continue;
+        if (!b || !thumbs || !thumbs[i] || !(p = stbi_load_from_memory(b, blen, &w, &h, &c, 4))) continue;
         int tw = IW, th = h * IW / w;
         if (th > IH) { th = IH; tw = w * IH / h; }
         for (int j = 0; j < th; j++)
@@ -749,8 +931,9 @@ int main(void) {
     wolfSSL_CTX_set_verify(ctx, WOLFSSL_VERIFY_NONE, 0);
     wolfSSL_CTX_SetIORecv(ctx, net_recv);
     wolfSSL_CTX_SetIOSend(ctx, net_send);
-    static char home[] = "<h1>PS2 Browser</h1><p>Type words to search, or an address, then press Enter.</p>"
-        "<ul><li>Arrows: move pointer<li>F1: click<li>F4: new address<li>F5: back<li>Page Up/Down: scroll</ul>";
+    static char home[] = "<h1>PS2 Browser (JS)</h1><p>Type words to search, or an address, then press Enter.</p>"
+        "<ul><li>Arrows: move pointer<li>F1: click<li>F4: new address<li>F5: back<li>Page Up/Down: scroll</ul>"
+        "<script>document.write('<p>JavaScript engine: Duktape active!</p>');</script>";
     render(home);
     present();
     browse();

@@ -20,6 +20,15 @@
 #include "font8x8_basic.h"
 #include "duktape.h"
 #include <audsrv.h>
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_NO_STDIO
+#define STBI_NO_HDR
+#define STBI_NO_LINEAR
+#define STBI_NO_THREAD_LOCALS
+#include "stb_image.h"
+#include <wolfssl/options.h>
+#include <wolfssl/ssl.h>
+
 #define MINIMP3_NO_SIMD
 #define MINIMP3_IMPLEMENTATION
 #include "minimp3.h"
@@ -32,15 +41,10 @@
 #define STB_VORBIS_NO_STDIO
 #define STB_VORBIS_NO_PUSHDATA_API
 #include "stb_vorbis.c"
-#define STB_IMAGE_IMPLEMENTATION
-#define STBI_NO_STDIO
-#define STBI_NO_HDR
-#define STBI_NO_LINEAR
-#define STBI_NO_THREAD_LOCALS
-#include "stb_image.h"
-#include <wolfssl/options.h>
-#include <wolfssl/ssl.h>
-
+#undef L
+#undef C
+#undef R
+#undef LOAD
 #define IRX(n) extern unsigned char n[]; extern unsigned int size_##n;
 IRX(dev9_irx) IRX(netman_irx) IRX(smap_irx) IRX(usbd_irx) IRX(kbd_irx) IRX(audsrv_irx) IRX(iomanx_irx) IRX(filexio_irx) IRX(bdm_irx) IRX(fatfs_irx) IRX(usbmass_irx)
 #define LOAD(n) SifExecModuleBuffer(n, size_##n, 0, NULL, NULL)
@@ -941,7 +945,7 @@ static void play(const char *url) {
                 if (size == 2) pcm[n] = d[off] << 8 | d[off + 1];
                 else {
                     int u = ~d[off] & 255;
-                    int v = (((u & 15) << 3) + 132 << ((u >> 4) & 7)) - 132;
+                    int v = ((((u & 15) << 3) + 132) << ((u >> 4) & 7)) - 132;
                     pcm[n] = u & 128 ? -v : v;
                 }
             }

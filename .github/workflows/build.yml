@@ -5,10 +5,13 @@ jobs:
     runs-on: ubuntu-latest
     container: ps2dev/ps2dev:latest
     steps:
-      - run: apk add build-base git gmp mpc1 mpfr4
+      - run: apk add build-base git gmp mpc1 mpfr4 xz
       - uses: actions/checkout@v4
       - run: wget https://raw.githubusercontent.com/nothings/stb/master/stb_image.h
       - run: wget https://raw.githubusercontent.com/dhepper/font8x8/master/font8x8_basic.h
+      - run: wget https://duktape.org/duktape-2.7.0.tar.xz
+      - run: tar -xJf duktape-2.7.0.tar.xz
+      - run: cp duktape-2.7.0/src/duktape.c duktape-2.7.0/src/duktape.h duktape-2.7.0/src/duk_config.h .
       - run: make
       - uses: actions/upload-artifact@v4
         with:

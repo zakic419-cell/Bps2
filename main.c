@@ -38,6 +38,7 @@ IRX(dev9_irx) IRX(netman_irx) IRX(smap_irx) IRX(usbd_irx) IRX(kbd_irx)
 static char page[PAGE_MAX + 1], links[LINKS][URL], cur[URL], hist[16][URL];
 static int nlinks, nhist;
 static int blen;
+static int stop_loading = 0;
 static u64 pkt[12 + 640 * 64 / 2] __attribute__((aligned(64)));
 
 /* Dynamic image list (no fixed 8-image limit) */
@@ -225,6 +226,17 @@ static void status(const char *fmt, ...) {
     vsnprintf(msg, 74, fmt, ap);
     va_end(ap);
     present();
+}
+
+static int check_stop(void) {
+    kbd_rawkey k;
+    while (PS2KbdReadRaw(&k) > 0) {
+        if (k.state == PS2KBD_RAWKEY_DOWN && k.key == 0x42) { /* F9: Stop */
+            stop_loading = 1;
+            return 1;
+        }
+    }
+    return stop_loading;
 }
 
 /* ---- page layout ---- */
@@ -630,6 +642,7 @@ static void render(char *s) {
 /* returns body, or NULL after printing why */
 static char *fetch(void) {
     for (int hop = 0; hop < 5; hop++) {
+        if (check_stop()) return NULL;
         char host[256], req[1024];
         const char *p, *path;
         int tls = !strncmp(cur, "https://", 8);
@@ -641,9 +654,10 @@ static char *fetch(void) {
         if (!path) path = "/";
         char *c = strchr(host, ':');
         if (c) { *c = 0; port = atoi(c + 1); }
-        status("Loading %.60s ...", cur);
+        status("Loading %.50s... (F9 stop)", cur);
         struct hostent *he = gethostbyname(host);
         if (!he) { status("Cannot find that site"); return NULL; }
+        if (check_stop()) return NULL;
         struct sockaddr_in a;
         memset(&a, 0, sizeof(a));
         a.sin_family = AF_INET;
@@ -672,13 +686,14 @@ static char *fetch(void) {
                 return NULL;
             }
             wolfSSL_write(ssl, req, n);
-            while (len < PAGE_MAX && (n = wolfSSL_read(ssl, page + len, PAGE_MAX - len)) > 0) len += n;
+            while (len < PAGE_MAX && !check_stop() && (n = wolfSSL_read(ssl, page + len, PAGE_MAX - len)) > 0) len += n;
             wolfSSL_free(ssl);
         } else {
             send(s, req, n, 0);
-            while (len < PAGE_MAX && (n = recv(s, page + len, PAGE_MAX - len, 0)) > 0) len += n;
+            while (len < PAGE_MAX && !check_stop() && (n = recv(s, page + len, PAGE_MAX - len, 0)) > 0) len += n;
         }
         disconnect(s);
+        if (stop_loading) return NULL;
         page[len] = 0;
         char *body = strstr(page, "\r\n\r\n");
         if (!body) { status("Bad reply from server"); return NULL; }
@@ -724,24 +739,33 @@ static int network(void) {
 
 static void load(void) {
     static char old[URL];
+    stop_loading = 0;
     char *body = fetch();
-    if (!body) return;
+    if (!body) {
+        if (stop_loading) status("Stopped");
+        return;
+    }
     scroll = 0;
     render(body);
+    present();
     strcpy(old, cur);
     for (int i = 0; i < nscripts; i++) {
+        if (check_stop()) { status("Stopped"); return; }
         strcpy(cur, ext_scripts[i]);
-        status("Script %d/%d...", i + 1, nscripts);
+        status("Script %d/%d... (F9 stop)", i + 1, nscripts);
         char *js_body = fetch();
         strcpy(cur, old);
+        if (stop_loading) { status("Stopped"); return; }
         if (js_body) js_eval(js_body);
     }
     for (int i = 0; i < nimgs; i++) {
+        if (check_stop()) { status("Stopped"); return; }
         int w, h, c;
         strcpy(cur, imgs[i]);
-        status("Picture %d/%d...", i + 1, nimgs);
+        status("Picture %d/%d... (F9 stop)", i + 1, nimgs);
         unsigned char *b = (unsigned char *)fetch(), *p;
         strcpy(cur, old);
+        if (stop_loading) { status("Stopped"); return; }
         if (!b || !thumbs || !thumbs[i] || !(p = stbi_load_from_memory(b, blen, &w, &h, &c, 4))) continue;
         int tw = IW, th = h * IW / w;
         if (th > IH) { th = IH; tw = w * IH / h; }
@@ -751,7 +775,7 @@ static void load(void) {
         stbi_image_free(p);
         present();
     }
-    status("Done");
+    status(stop_loading ? "Stopped" : "Done");
 }
 
 static void visit(const char *to) {
@@ -865,11 +889,13 @@ static void browse(void) {
             arrows = on ? arrows | bit : arrows & ~bit;
             if (!on || bit) continue;
             dirty = 1;
-            if (k.key == 0x3A) click();                                  /* F1 */
-            else if (k.key == 0x3D) { editing = 1; addr[0] = 0; }        /* F4 */
-            else if (k.key == 0x3E) { editing = 0; back(); }             /* F5 */
-            else if (k.key == 0x4B) move = -(BOT - TOP - 24);            /* Page Up */
-            else if (k.key == 0x4E) move = BOT - TOP - 24;               /* Page Down */
+            if (k.key == 0x3A) click();                                      /* F1 */
+            else if (k.key == 0x3D) { editing = 1; addr[0] = 0; }            /* F4 */
+            else if (k.key == 0x3E) { editing = 0; back(); }                 /* F5 */
+            else if (k.key == 0x42) { stop_loading = 1; status("Stopped"); } /* F9: Stop */
+            else if (k.key == 0x43) { if (cur[0]) { editing = 0; load(); } } /* F10: Reload */
+            else if (k.key == 0x4B) move = -(BOT - TOP - 24);                /* Page Up */
+            else if (k.key == 0x4E) move = BOT - TOP - 24;                   /* Page Down */
             else {
                 char c = typed(k.key, shift);
                 if (!c) continue;
@@ -932,7 +958,7 @@ int main(void) {
     wolfSSL_CTX_SetIORecv(ctx, net_recv);
     wolfSSL_CTX_SetIOSend(ctx, net_send);
     static char home[] = "<h1>PS2 Browser (JS)</h1><p>Type words to search, or an address, then press Enter.</p>"
-        "<ul><li>Arrows: move pointer<li>F1: click<li>F4: new address<li>F5: back<li>Page Up/Down: scroll</ul>"
+        "<ul><li>Arrows: move pointer<li>F1: click<li>F4: new address<li>F5: back<li>F9: stop loading<li>F10: reload<li>Page Up/Down: scroll</ul>"
         "<script>document.write('<p>JavaScript engine: Duktape active!</p>');</script>";
     render(home);
     present();

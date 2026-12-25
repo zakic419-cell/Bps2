@@ -377,7 +377,7 @@ static void render(char *s) {
             } else if (!strcmp(name, "img")) {
                 if (nimgs < 8 && attr(tag, "src", val, URL) && strncmp(val, "data:", 5)) {
                     resolve(val, imgs[nimgs++]);
-                    brk(0);
+                    endline(0);
                     Item *it = add();
                     if (it) { it->img = nimgs; it->link = link ? nlinks : 0; }
                     lineh = IH + 4;

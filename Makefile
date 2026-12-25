@@ -1,7 +1,7 @@
 EE_BIN = browser.elf
-IRX = dev9 netman smap usbd kbd
+IRX = dev9 netman smap usbd kbd iomanx filexio bdm fatfs usbmass audsrv
 EE_OBJS = main.o duktape.o $(IRX:%=%_irx.o)
-EE_LIBS = -ldebug -lkbd -lpad -lpatches -lwolfssl -ldma -lnetman -lps2ip -lm
+EE_LIBS = -ldebug -lkbd -lpad -laudsrv -lpatches -lwolfssl -ldma -lnetman -lps2ip -lm
 EE_INCS += -I$(PS2SDK)/ports/include
 EE_LDFLAGS += -L$(PS2SDK)/ports/lib
 
@@ -21,6 +21,24 @@ usbd_irx.c:
 
 kbd_irx.c:
 	$(PS2SDK)/bin/bin2c $(PS2SDK)/iop/irx/ps2kbd.irx $@ kbd_irx
+
+iomanx_irx.c:
+	$(PS2SDK)/bin/bin2c $(PS2SDK)/iop/irx/iomanX.irx $@ iomanx_irx
+
+filexio_irx.c:
+	$(PS2SDK)/bin/bin2c $(PS2SDK)/iop/irx/fileXio.irx $@ filexio_irx
+
+bdm_irx.c:
+	$(PS2SDK)/bin/bin2c $(PS2SDK)/iop/irx/bdm.irx $@ bdm_irx
+
+fatfs_irx.c:
+	$(PS2SDK)/bin/bin2c $(PS2SDK)/iop/irx/bdmfs_fatfs.irx $@ fatfs_irx
+
+usbmass_irx.c:
+	$(PS2SDK)/bin/bin2c $(PS2SDK)/iop/irx/usbmass_bd.irx $@ usbmass_irx
+
+audsrv_irx.c:
+	$(PS2SDK)/bin/bin2c $(PS2SDK)/iop/irx/audsrv.irx $@ audsrv_irx
 
 include $(PS2SDK)/samples/Makefile.pref
 include $(PS2SDK)/samples/Makefile.eeglobal

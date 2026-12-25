@@ -19,6 +19,19 @@
 #include <stdarg.h>
 #include "font8x8_basic.h"
 #include "duktape.h"
+#include <audsrv.h>
+#define MINIMP3_NO_SIMD
+#define MINIMP3_IMPLEMENTATION
+#include "minimp3.h"
+#define DR_WAV_NO_STDIO
+#define DR_WAV_IMPLEMENTATION
+#include "dr_wav.h"
+#define DR_FLAC_NO_STDIO
+#define DR_FLAC_IMPLEMENTATION
+#include "dr_flac.h"
+#define STB_VORBIS_NO_STDIO
+#define STB_VORBIS_NO_PUSHDATA_API
+#include "stb_vorbis.c"
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_NO_STDIO
 #define STBI_NO_HDR
@@ -29,10 +42,10 @@
 #include <wolfssl/ssl.h>
 
 #define IRX(n) extern unsigned char n[]; extern unsigned int size_##n;
-IRX(dev9_irx) IRX(netman_irx) IRX(smap_irx) IRX(usbd_irx) IRX(kbd_irx)
+IRX(dev9_irx) IRX(netman_irx) IRX(smap_irx) IRX(usbd_irx) IRX(kbd_irx) IRX(audsrv_irx) IRX(iomanx_irx) IRX(filexio_irx) IRX(bdm_irx) IRX(fatfs_irx) IRX(usbmass_irx)
 #define LOAD(n) SifExecModuleBuffer(n, size_##n, 0, NULL, NULL)
 
-#define PAGE_MAX (2*1024*1024)
+#define PAGE_MAX (4*1024*1024)
 #define LINKS 500
 #define URL 512
 static char page[PAGE_MAX + 1], links[LINKS][URL], cur[URL], hist[16][URL];
@@ -260,7 +273,13 @@ static Item *add(void) {
     return it;
 }
 
+static int center, linestart;
+
 static void newline(void) {
+    if (linestart > nitems) linestart = 0;
+    if (center && col && col < WIDTH)
+        for (int i = linestart; i < nitems; i++) items[i].x += (WIDTH - col) / 2;
+    linestart = nitems;
     docy += lineh;
     lineh = 18;
     col = 0;
@@ -502,7 +521,21 @@ static int in(const char *name, const char *list) {
     return strstr(list, k) != NULL;
 }
 
+/* <font color>: 0 means keep the normal colour */
+static u32 html_color(const char *v) {
+    static const char *names[] = {"red", "green", "blue", "navy", "maroon", "purple", "teal", "gray"};
+    static const u32 rgb[] = {0xFF0000, 0x008000, 0x0000FF, 0x000080, 0x800000, 0x800080, 0x008080, 0x808080};
+    unsigned c = 0;
+    for (int i = 0; i < 8; i++) if (!strcasecmp(v, names[i])) c = rgb[i];
+    if (v[0] == '#' && strlen(v) == 7) c = strtoul(v + 1, NULL, 16);
+    int r = c >> 16 & 255, g = c >> 8 & 255, b = c & 255;
+    if (r + g + b > 600) return 0;   /* too light for a white page */
+    return b << 16 | g << 8 | r;
+}
+
 static void render(char *s) {
+    u32 fontc = 0;
+    center = linestart = 0;
     char w[72], tag[1024], name[12], val[URL], abs_url[URL];
     int n = 0, pre = 0, link = 0, bold = 0, head = 0, depth = 0, cell = 0;
     int list[8] = {0};   /* 0 = bullets, else next number */
@@ -571,6 +604,13 @@ static void render(char *s) {
                     resolve(val, links[nlinks++]);
                     link = 1;
                 }
+            } else if (!strcmp(name, "center")) {
+                endline(0);
+                center = !close;
+            } else if (!strcmp(name, "font")) {
+                char v[16] = "";
+                if (!close) attr(tag, "color", v, sizeof(v));
+                fontc = html_color(v);
             } else if (!strcmp(name, "form")) {
                 formact[0] = 0;
                 if (!close && !(attr(tag, "method", val, 8) && !strcasecmp(val, "post"))) {
@@ -581,6 +621,16 @@ static void render(char *s) {
                 char type[16] = "", field[64] = "";
                 attr(tag, "type", type, sizeof(type));
                 attr(tag, "name", field, sizeof(field));
+                if (formact[0] && field[0] && !strcasecmp(type, "hidden")) {
+                    char hv[128] = "";
+                    attr(tag, "value", hv, sizeof(hv));
+                    int len = strlen(formact);
+                    len += snprintf(formact + len, URL - len, "%c%s=", strchr(formact, '?') ? '&' : '?', field);
+                    for (const char *q = hv; *q && len < URL - 4; q++) {
+                        if (isalnum((unsigned char)*q)) formact[len++] = *q, formact[len] = 0;
+                        else len += snprintf(formact + len, URL - len, "%%%02X", (unsigned char)*q);
+                    }
+                }
                 if (formact[0] && field[0] && nlinks < LINKS &&
                     (!type[0] || !strcasecmp(type, "text") || !strcasecmp(type, "search"))) {
                     snprintf(links[nlinks++], URL, "form:%.400s%c%s=", formact,
@@ -591,8 +641,10 @@ static void render(char *s) {
                     color = BLACK;
                     endline(0);
                 }
-            } else if (!strcmp(name, "img")) {
-                if (attr(tag, "src", val, URL) && strncmp(val, "data:", 5)) {
+            } else if (!strcmp(name, "img") || (!close && !strcmp(name, "video"))) {
+                /* lazy-loaded thumbnails keep the real address in data-src */
+                if ((attr(tag, "data-src", val, URL) || attr(tag, "poster", val, URL) ||
+                     attr(tag, "src", val, URL)) && strncmp(val, "data:", 5) && !(name[0] == 'v' && strstr(val, ".mp4"))) {
                     resolve(val, abs_url);
                     int slot = add_image_slot(abs_url);
                     if (slot) {
@@ -647,7 +699,7 @@ static void render(char *s) {
             } else if (in(name, " div section article header footer nav main aside dt dd caption figure figcaption ")) {
                 endline(0);
             }
-            color = link ? LINKC : head ? HEADC : bold ? BOLDC : BLACK;
+            color = link ? LINKC : head ? HEADC : fontc ? fontc : bold ? BOLDC : BLACK;
             continue;
         }
         const char *p = s;
@@ -831,7 +883,107 @@ static void load(void) {
     else status(stop_loading ? "Stopped" : "Done");
 }
 
+static int is_audio(const char *u) {
+    static const char *ext[] = {"mp3","mp2","wav","aif","aiff","au","snd","ogg","flac","raw","pcm"};
+    char path[URL];
+    snprintf(path, URL, "%.*s", (int)strcspn(u, "?#"), u);
+    char *dot = strrchr(path, '.');
+    for (int i = 0; dot && i < 11; i++)
+        if (!strcasecmp(dot + 1, ext[i])) return 1;
+    return 0;
+}
+
+static struct audsrv_fmt_t afmt;
+
+/* returns 0 to stop: user pressed F9, or a format the PS2 cannot play */
+static int out(const short *pcm, int frames, int channels, int rate) {
+    if (check_stop() || channels < 1 || channels > 2) return 0;
+    if (afmt.freq != rate || afmt.channels != channels) {
+        afmt.freq = rate; afmt.bits = 16; afmt.channels = channels;
+        if (audsrv_set_format(&afmt)) { afmt.freq = 0; return 0; }
+    }
+    int bytes = frames * channels * 2;
+    audsrv_wait_audio(bytes);
+    audsrv_play_audio((const char *)pcm, bytes);
+    return 1;
+}
+
+static unsigned be32(const unsigned char *p) {
+    return (unsigned)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3];
+}
+
+static void play(const char *url) {
+    static char old[URL];
+    static short pcm[4096];
+    stop_loading = 0;
+    strcpy(old, cur);
+    snprintf(cur, URL, "%s", url);
+    unsigned char *d = (unsigned char *)fetch();
+    int raw = findi(cur, ".raw") || findi(cur, ".pcm");
+    strcpy(cur, old);
+    if (!d) return;
+    int left = blen, n;
+    drwav wav;
+    afmt.freq = 0;
+    audsrv_set_volume(MAX_VOLUME);
+    status("Playing... (F9 stop)");
+    if (raw) {
+        /* no header: assume 44100 Hz, 16-bit stereo */
+        for (int off = 0; off + 4096 <= left; off += 4096) {
+            memcpy(pcm, d + off, 4096);
+            if (!out(pcm, 1024, 2, 44100)) break;
+        }
+    } else if (left > 24 && !memcmp(d, ".snd", 4)) {
+        unsigned off = be32(d + 4), enc = be32(d + 12), rate = be32(d + 16), ch = be32(d + 20);
+        int size = enc == 1 ? 1 : enc == 3 ? 2 : 0;   /* mu-law or 16-bit */
+        while (size && (ch == 1 || ch == 2) && off < (unsigned)left) {
+            for (n = 0; n < 2048 && off + size <= (unsigned)left; n++, off += size) {
+                if (size == 2) pcm[n] = d[off] << 8 | d[off + 1];
+                else {
+                    int u = ~d[off] & 255;
+                    int v = (((u & 15) << 3) + 132 << ((u >> 4) & 7)) - 132;
+                    pcm[n] = u & 128 ? -v : v;
+                }
+            }
+            if (!n || !out(pcm, n / ch, ch, rate)) break;
+        }
+    } else if (left > 4 && !memcmp(d, "fLaC", 4)) {
+        drflac *f = drflac_open_memory(d, left, NULL);
+        if (f && f->channels <= 2)
+            while ((n = drflac_read_pcm_frames_s16(f, 1024, pcm)) > 0 && out(pcm, n, f->channels, f->sampleRate));
+        if (f) drflac_close(f);
+    } else if (left > 4 && !memcmp(d, "OggS", 4)) {
+        int err;
+        stb_vorbis *v = stb_vorbis_open_memory(d, left, &err, NULL);
+        if (v) {
+            stb_vorbis_info i = stb_vorbis_get_info(v);
+            if (i.channels <= 2)
+                while ((n = stb_vorbis_get_samples_short_interleaved(v, i.channels, pcm, 2048)) > 0 &&
+                       out(pcm, n, i.channels, i.sample_rate));
+            stb_vorbis_close(v);
+        }
+    } else if (drwav_init_memory(&wav, d, left, NULL)) {   /* WAV, AIFF, ADPCM */
+        if (wav.channels <= 2)
+            while ((n = drwav_read_pcm_frames_s16(&wav, 1024, pcm)) > 0 && out(pcm, n, wav.channels, wav.sampleRate));
+        drwav_uninit(&wav);
+    } else {   /* MP3, MP2 */
+        static mp3dec_t dec;
+        mp3dec_frame_info_t info;
+        mp3dec_init(&dec);
+        while (left > 0) {
+            n = mp3dec_decode_frame(&dec, d, left, pcm, &info);
+            if (!info.frame_bytes) break;
+            d += info.frame_bytes;
+            left -= info.frame_bytes;
+            if (n && !out(pcm, n, info.channels, info.hz)) break;
+        }
+    }
+    audsrv_stop_audio();
+    status(afmt.freq ? "Stopped playing" : "Cannot play this file");
+}
+
 static void visit(const char *to) {
+    if (is_audio(to)) { play(to); return; }
     static char next[URL];
     snprintf(next, URL, "%s", to);
     if (cur[0]) {
@@ -929,6 +1081,45 @@ static char typed(int k, int shift) {
 
 static char padbuf[256] __attribute__((aligned(64)));
 
+/* save a link, or this page, to the USB flash drive */
+static void download(const char *url) {
+    static char old[URL], path[96];
+    char name[64];
+    int n = 0;
+    if (!url[0] || !strncmp(url, "form:", 5)) return;
+    stop_loading = 0;
+    strcpy(old, cur);
+    snprintf(cur, URL, "%s", url);
+    char *body = fetch();
+    const char *host = strstr(cur, "://"), *p = strrchr(cur, '/');
+    if (p && host && p > host + 2)
+        for (p++; *p && *p != '?' && *p != '#' && n < 60; p++)
+            name[n++] = isalnum((unsigned char)*p) || strchr("._-", *p) ? *p : '_';
+    name[n] = 0;
+    strcpy(cur, old);
+    if (!body) return;
+    if (strncmp(page + 9, "200", 3)) { status("Server refused the download"); return; }
+    if ((int)(body - page) + blen >= PAGE_MAX) { status("Too big (limit 4 MB)"); return; }
+    snprintf(path, sizeof(path), "mass:/%s", n ? name : "page.htm");
+    FILE *f = fopen(path, "wb");
+    if (!f) { status("No USB flash drive found"); return; }
+    int ok = fwrite(body, 1, blen, f) == (size_t)blen;
+    if (fclose(f)) ok = 0;
+    status(ok ? "Saved %s" : "Could not save %s", path);
+}
+
+/* what to save: the photo under the pointer, else the link, else the page */
+static const char *target(void) {
+    for (int n = 0; n < nitems; n++) {
+        Item *it = &items[n];
+        if (!it->img || py < TOP || py >= BOT) continue;
+        int x = 24 + it->x, y = TOP + it->y - scroll;
+        if (px >= x && px < x + (int)thumbs[it->img - 1][0] && py >= y && py < y + (int)thumbs[it->img - 1][1])
+            return imgs[it->img - 1];
+    }
+    return hover() ? links[hover() - 1] : cur;
+}
+
 static void browse(void) {
     unsigned last = 0;
     int analog = 0, over = 0, arrows = 0, shift = 0, speed = 3;
@@ -961,6 +1152,7 @@ static void browse(void) {
         if (down & PAD_TRIANGLE) { formq[0] = 0; editing = 1; addr[0] = 0; dirty = 1; }
         if (down & PAD_CIRCLE) { editing = 0; back(); dirty = 1; }
         if (down & PAD_CROSS) { click(); dirty = 1; }
+        if (down & PAD_SQUARE) { download(target()); dirty = 1; }
         while (PS2KbdReadRaw(&k) > 0) {
             int on = k.state == PS2KBD_RAWKEY_DOWN, bit = 0;
             if (k.key == 0xE1) shift = on ? shift | 1 : shift & ~1;
@@ -969,7 +1161,8 @@ static void browse(void) {
             arrows = on ? arrows | bit : arrows & ~bit;
             if (!on || bit) continue;
             dirty = 1;
-            if (k.key == 0x3A) click();                                      /* F1 */
+            if (k.key == 0x3B) { download(target()); dirty = 0; } /* F2 */
+            else if (k.key == 0x3A) click();                                      /* F1 */
             else if (k.key == 0x3D) { formq[0] = 0; editing = 1; addr[0] = 0; } /* F4 */
             else if (k.key == 0x3E) { editing = 0; back(); }                 /* F5 */
             else if (k.key == 0x42) { stop_loading = 1; status("Stopped"); } /* F9: Stop */
@@ -1020,8 +1213,12 @@ int main(void) {
     init_scr();
     scr_setCursor(0);
     LOAD(dev9_irx); LOAD(netman_irx); LOAD(smap_irx); LOAD(usbd_irx); LOAD(kbd_irx);
+    LOAD(iomanx_irx); LOAD(filexio_irx); LOAD(bdm_irx); LOAD(fatfs_irx); LOAD(usbmass_irx);
     SifLoadModule("rom0:SIO2MAN", 0, NULL);
     SifLoadModule("rom0:PADMAN", 0, NULL);
+    SifLoadModule("rom0:LIBSD", 0, NULL);
+    LOAD(audsrv_irx);
+    audsrv_init();
     padInit(0);
     padPortOpen(0, 0, padbuf);
     PS2KbdInit();
@@ -1038,7 +1235,7 @@ int main(void) {
     wolfSSL_CTX_SetIORecv(ctx, net_recv);
     wolfSSL_CTX_SetIOSend(ctx, net_send);
     static char home[] = "<h1>PS2 Browser (JS)</h1><p>Type words to search, or an address, then press Enter.</p>"
-        "<ul><li>Arrows: move pointer<li>F1: click<li>F4: new address<li>F5: back<li>F9: stop loading<li>F10: reload<li>Page Up/Down: scroll</ul>"
+        "<ul><li>Arrows: move pointer<li>F1: click<li>F2: download<li>F4: new address<li>F5: back<li>F9: stop loading<li>F10: reload<li>Page Up/Down: scroll</ul>"
         "<script>document.write('<p>JavaScript engine: Duktape active!</p>');</script>";
     render(home);
     present();

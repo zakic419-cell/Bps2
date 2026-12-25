@@ -67,6 +67,7 @@ static char *findi(char *s, const char *find) {
 #define TEXT  (256*1024)
 #define IW 160
 #define IH 120
+#define IMG_RAM (8 * 1024 * 1024)
 
 #define WHITE 0xFFFFFF
 #define BLACK 0x101010
@@ -123,9 +124,10 @@ static int add_image_slot(const char *url) {
         thumbs = new_thumbs;
         thumbs_cap = new_cap;
     }
-    u32 *buf = malloc(IW * IH * sizeof(u32));
+    u32 *buf = malloc((IW * IH + 2) * sizeof(u32));
     if (!buf) return 0;
-    memset(buf, 0xEE, IW * IH * sizeof(u32));
+    memset(buf, 0xEE, (IW * IH + 2) * sizeof(u32));
+    buf[0] = IW; buf[1] = IH;
     thumbs[nimgs] = buf;
     snprintf(imgs[nimgs], URL, "%s", url);
     nimgs++;
@@ -165,13 +167,17 @@ static void paint(void) {
     for (int n = 0; n < nitems; n++) {
         Item *it = &items[n];
         int y = TOP + it->y - scroll;
-        if (y >= BOT || y + IH < TOP) continue;
+        int tall = 32;
+        if (it->img && thumbs && thumbs[it->img - 1]) tall = thumbs[it->img - 1][1];
+        if (y >= BOT || y + tall < TOP) continue;
         if (it->img) {
             int idx = it->img - 1;
             if (thumbs && idx >= 0 && idx < thumbs_cap && thumbs[idx]) {
-                for (int j = 0; j < IH; j++)
+                int iw = thumbs[idx][0], ih = thumbs[idx][1];
+                if (iw > W - 24 - it->x) iw = W - 24 - it->x;
+                for (int j = 0; j < ih; j++)
                     if (y + j >= TOP && y + j < BOT)
-                        memcpy(&fb[(y + j) * W + 24 + it->x], &thumbs[idx][j * IW], IW * 4);
+                        memcpy(&fb[(y + j) * W + 24 + it->x], &thumbs[idx][2 + j * thumbs[idx][0]], iw * 4);
             }
             continue;
         }
@@ -183,12 +189,15 @@ static void paint(void) {
     rect(0, 0, W, TOP - 4, GREY);
     rect(24, 16, 48, 22, WHITE);
     draw(32, 19, "<--", nhist ? BLACK : 0x909090, 1, 0, H);
-    rect(80, 16, 536, 22, WHITE);
-    if (editing) rect(80, 36, 536, 2, LINKC);
+    /* search box with a border, plus a button */
+    rect(78, 14, 484, 26, editing ? LINKC : 0x808080);
+    rect(80, 16, 480, 22, WHITE);
+    rect(566, 14, 50, 26, LINKC);
+    draw(575, 19, "GO", WHITE, 2 / 2, 0, H);
     const char *a = editing ? addr : cur[0] ? cur : "Search or type URL";
     int len = strlen(a);
-    char shown[68];
-    snprintf(shown, sizeof(shown), "%.65s%s", editing && len > 65 ? a + len - 65 : a, editing ? "_" : "");
+    char shown[60];
+    snprintf(shown, sizeof(shown), "%.57s%s", editing && len > 57 ? a + len - 57 : a, editing ? "_" : "");
     draw(88, 19, shown, BLACK, 1, 0, H);
     rect(0, BOT, W, H - BOT, GREY);
     draw(24, BOT + 1, msg, BLACK, 1, 0, H);
@@ -291,6 +300,9 @@ static void resolve(const char *h, char *out) {
 static int gap, blank, color = BLACK;
 
 /* put text on the line; gap means there was white space before it */
+static char formact[URL];   /* where the current <form> sends */
+static char formq[URL];      /* set while typing in a page's search box */
+
 static void word(const char *w) {
     int n = strlen(w), sc = color == HEADC ? 2 : 1, sp;
     if (!n) return;
@@ -495,6 +507,7 @@ static void render(char *s) {
     int n = 0, pre = 0, link = 0, bold = 0, head = 0, depth = 0, cell = 0;
     int list[8] = {0};   /* 0 = bullets, else next number */
     clear_media();
+    formact[0] = formq[0] = 0;
     nlinks = col = gap = 0;
     nitems = ntext = docy = 0;
     lineh = 18;
@@ -557,6 +570,26 @@ static void render(char *s) {
                     val[strcspn(val, "#")] = 0;
                     resolve(val, links[nlinks++]);
                     link = 1;
+                }
+            } else if (!strcmp(name, "form")) {
+                formact[0] = 0;
+                if (!close && !(attr(tag, "method", val, 8) && !strcasecmp(val, "post"))) {
+                    if (attr(tag, "action", val, URL) && val[0]) resolve(val, formact);
+                    else snprintf(formact, URL, "%s", cur);
+                }
+            } else if (!close && !strcmp(name, "input")) {
+                char type[16] = "", field[64] = "";
+                attr(tag, "type", type, sizeof(type));
+                attr(tag, "name", field, sizeof(field));
+                if (formact[0] && field[0] && nlinks < LINKS &&
+                    (!type[0] || !strcasecmp(type, "text") || !strcasecmp(type, "search"))) {
+                    snprintf(links[nlinks++], URL, "form:%.400s%c%s=", formact,
+                             strchr(formact, '?') ? '&' : '?', field);
+                    endline(0);
+                    color = LINKC;
+                    word("[ Search here...              ]");
+                    color = BLACK;
+                    endline(0);
                 }
             } else if (!strcmp(name, "img")) {
                 if (attr(tag, "src", val, URL) && strncmp(val, "data:", 5)) {
@@ -758,6 +791,7 @@ static void load(void) {
         if (stop_loading) { status("Stopped"); return; }
         if (js_body) js_eval(js_body);
     }
+    int used = 0, skipped = 0;
     for (int i = 0; i < nimgs; i++) {
         if (check_stop()) { status("Stopped"); return; }
         int w, h, c;
@@ -767,15 +801,34 @@ static void load(void) {
         strcpy(cur, old);
         if (stop_loading) { status("Stopped"); return; }
         if (!b || !thumbs || !thumbs[i] || !(p = stbi_load_from_memory(b, blen, &w, &h, &c, 4))) continue;
-        int tw = IW, th = h * IW / w;
-        if (th > IH) { th = IH; tw = w * IH / h; }
+        /* real size; only shrink if wider than the screen */
+        int tw = w, th = h;
+        if (tw > WIDTH) { tw = WIDTH; th = h * WIDTH / w; }
+        if (th < 1) th = 1;
+        u32 *pic = NULL;
+        if (used + tw * th * 4 <= IMG_RAM) pic = malloc((tw * th + 2) * sizeof(u32));
+        if (!pic) { skipped++; stbi_image_free(p); continue; }
+        used += tw * th * 4;
+        pic[0] = tw; pic[1] = th;
         for (int j = 0; j < th; j++)
             for (int k = 0; k < tw; k++)
-                memcpy(&thumbs[i][j * IW + k], p + ((j * h / th) * w + k * w / tw) * 4, 4);
+                memcpy(&pic[2 + j * tw + k], p + ((j * h / th) * w + k * w / tw) * 4, 4);
+        int delta = th - (int)thumbs[i][1];
+        free(thumbs[i]);
+        thumbs[i] = pic;
+        /* move everything below this picture */
+        for (int m = 0; m < nitems; m++)
+            if (items[m].img == i + 1) {
+                for (int q = 0; q < nitems; q++)
+                    if (items[q].y > items[m].y) items[q].y += delta;
+                docy += delta;
+                break;
+            }
         stbi_image_free(p);
         present();
     }
-    status(stop_loading ? "Stopped" : "Done");
+    if (skipped) status("Done. %d pictures skipped (not enough RAM)", skipped);
+    else status(stop_loading ? "Stopped" : "Done");
 }
 
 static void visit(const char *to) {
@@ -799,6 +852,26 @@ static void go(void) {
     static char to[URL];
     editing = 0;
     if (!addr[0]) return;
+    if (formq[0]) {
+        /* Google's results need full JavaScript, so use FrogFind for them */
+        if (strstr(formq, "google.")) {
+            static char keep2[URL];
+            strcpy(keep2, cur);
+            search(addr);
+            strcpy(to, cur);
+            strcpy(cur, keep2);
+        } else {
+            int n = snprintf(to, URL, "%s", formq);
+            for (const char *q = addr; *q && n < URL - 4; q++) {
+                if (isalnum((unsigned char)*q)) to[n++] = *q;
+                else n += snprintf(to + n, URL - n, "%%%02X", (unsigned char)*q);
+            }
+            to[n] = 0;
+        }
+        formq[0] = 0;
+        visit(to);
+        return;
+    }
     if (strstr(addr, "://")) snprintf(to, URL, "%s", addr);
     else if (strchr(addr, ' ') || !strchr(addr, '.')) {
         static char keep[URL];
@@ -817,8 +890,8 @@ static int hover(void) {
         Item *it = &items[n];
         if (!it->link) continue;
         int x = 24 + it->x, y = TOP + it->y - scroll;
-        int w = it->img ? IW : 8 * it->scale * (int)strlen(text + it->text);
-        int h = it->img ? IH : 16 * it->scale;
+        int w = it->img ? (int)thumbs[it->img - 1][0] : 8 * it->scale * (int)strlen(text + it->text);
+        int h = it->img ? (int)thumbs[it->img - 1][1] : 16 * it->scale;
         if (px >= x && px < x + w && py >= y && py < y + h) return it->link;
     }
     return 0;
@@ -833,8 +906,15 @@ static void scroll_by(int move) {
 
 static void click(void) {
     int link = hover();
+    if (link && !strncmp(links[link - 1], "form:", 5)) {
+        snprintf(formq, URL, "%s", links[link - 1] + 5);
+        editing = 1; addr[0] = 0;
+        return;
+    }
+    if (py < TOP) formq[0] = 0;
     if (py >= 16 && py < 38 && px >= 24 && px < 72) { editing = 0; back(); }
-    else if (py >= 16 && py < 38 && px >= 80 && px < 616) { editing = 1; addr[0] = 0; }
+    else if (py >= 16 && py < 38 && px >= 80 && px < 562) { editing = 1; addr[0] = 0; }
+    else if (py >= 14 && py < 40 && px >= 566 && px < 616) { if (editing) go(); else { editing = 1; addr[0] = 0; } }
     else if (link) { editing = 0; visit(links[link - 1]); }
 }
 
@@ -878,7 +958,7 @@ static void browse(void) {
         if (held & PAD_DOWN) move = 24;
         if (down & PAD_L1) move = -(BOT - TOP - 24);
         if (down & PAD_R1) move = BOT - TOP - 24;
-        if (down & PAD_TRIANGLE) { editing = 1; addr[0] = 0; dirty = 1; }
+        if (down & PAD_TRIANGLE) { formq[0] = 0; editing = 1; addr[0] = 0; dirty = 1; }
         if (down & PAD_CIRCLE) { editing = 0; back(); dirty = 1; }
         if (down & PAD_CROSS) { click(); dirty = 1; }
         while (PS2KbdReadRaw(&k) > 0) {
@@ -890,7 +970,7 @@ static void browse(void) {
             if (!on || bit) continue;
             dirty = 1;
             if (k.key == 0x3A) click();                                      /* F1 */
-            else if (k.key == 0x3D) { editing = 1; addr[0] = 0; }            /* F4 */
+            else if (k.key == 0x3D) { formq[0] = 0; editing = 1; addr[0] = 0; } /* F4 */
             else if (k.key == 0x3E) { editing = 0; back(); }                 /* F5 */
             else if (k.key == 0x42) { stop_loading = 1; status("Stopped"); } /* F9: Stop */
             else if (k.key == 0x43) { if (cur[0]) { editing = 0; load(); } } /* F10: Reload */

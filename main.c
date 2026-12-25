@@ -794,8 +794,12 @@ static char *fetch(void) {
             if (s >= 0) disconnect(s);
             return NULL;
         }
-        n = snprintf(req, sizeof(req), "GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: PS2Browser/1\r\n"
-                     "Accept-Encoding: identity\r\nConnection: close\r\n\r\n", path, host);
+        n = snprintf(req, sizeof(req), "GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: %s\r\n"
+                     "Accept-Encoding: identity\r\nConnection: close\r\n\r\n", path, host,
+                     /* S60Tube is made for Nokia phones and may refuse other browsers */
+                     strstr(host, "s60tube") ? "Mozilla/5.0 (SymbianOS/9.2; U; Series60/3.1 NokiaE51-1/200.34.36; "
+                     "Profile/MIDP-2.0 Configuration/CLDC-1.1) AppleWebKit/413 (KHTML, like Gecko) Safari/413"
+                     : "PS2Browser/1");
         if (tls) {
             ssl = wolfSSL_new(ctx);
             if (!ssl) { status("HTTPS setup failed"); disconnect(s); return NULL; }

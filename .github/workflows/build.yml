@@ -8,6 +8,7 @@ jobs:
       - run: apk add build-base git gmp mpc1 mpfr4
       - uses: actions/checkout@v4
       - run: wget https://raw.githubusercontent.com/nothings/stb/master/stb_image.h
+      - run: wget https://raw.githubusercontent.com/dhepper/font8x8/master/font8x8_basic.h
       - run: make
       - uses: actions/upload-artifact@v4
         with:

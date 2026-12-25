@@ -27,6 +27,14 @@ IRX(dev9_irx) IRX(netman_irx) IRX(smap_irx) IRX(usbd_irx) IRX(kbd_irx)
 static char page[PAGE_MAX + 1], links[LINKS][URL], cur[URL], hist[16][URL];
 static int nlinks, col, row, nhist, quit;
 
+/* case-insensitive strstr */
+static char *findi(char *s, const char *find) {
+    size_t n = strlen(find);
+    for (; *s; s++)
+        if (!strncasecmp(s, find, n)) return s;
+    return NULL;
+}
+
 static char key(void) {
     char c;
     while (!PS2KbdRead(&c)) usleep(10000);
@@ -113,7 +121,7 @@ static void render(char *s) {
             if (!strncasecmp(tag, "script", 6) || !strncasecmp(tag, "style", 5)) skip = 1;
             else if (!strncasecmp(tag, "/script", 7) || !strncasecmp(tag, "/style", 6)) skip = 0;
             else if (!skip && tolower((unsigned char)tag[0]) == 'a' && isspace((unsigned char)tag[1])) {
-                char *h = strcasestr(tag, "href=");
+                char *h = findi(tag, "href=");
                 if (h && nlinks < LINKS) {
                     char q = h[5], href[URL];
                     int quoted = (q == '"' || q == '\''), i = 0;
@@ -211,7 +219,7 @@ static char *fetch(void) {
         if (!body) { scr_printf("Bad reply from server\n"); return NULL; }
         *body = 0;
         body += 4;
-        char *loc = strcasestr(page, "\r\nLocation:");
+        char *loc = findi(page, "\r\nLocation:");
         if (!loc || !strchr("3", page[9])) return body;
         char to[URL], next[URL];
         for (loc += 11; *loc == ' '; loc++);

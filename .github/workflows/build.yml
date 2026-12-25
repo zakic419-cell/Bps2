@@ -12,6 +12,10 @@ jobs:
       - run: wget https://duktape.org/duktape-2.7.0.tar.xz
       - run: tar -xJf duktape-2.7.0.tar.xz
       - run: cp duktape-2.7.0/src/duktape.c duktape-2.7.0/src/duktape.h duktape-2.7.0/src/duk_config.h .
+      - run: wget https://raw.githubusercontent.com/lieff/minimp3/master/minimp3.h
+      - run: wget https://raw.githubusercontent.com/mackron/dr_libs/master/dr_wav.h
+      - run: wget https://raw.githubusercontent.com/mackron/dr_libs/master/dr_flac.h
+      - run: wget https://raw.githubusercontent.com/nothings/stb/master/stb_vorbis.c
       - run: make
       - uses: actions/upload-artifact@v4
         with:

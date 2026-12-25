@@ -15,6 +15,9 @@
 #include <ps2ip.h>
 #include <netdb.h>
 #include <dma.h>
+#include <libpad.h>
+#include <stdarg.h>
+#include "font8x8_basic.h"
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_NO_STDIO
 #define STBI_NO_HDR
@@ -33,23 +36,10 @@ IRX(dev9_irx) IRX(netman_irx) IRX(smap_irx) IRX(usbd_irx) IRX(kbd_irx)
 #define LINKS 200
 #define URL 512
 static char page[PAGE_MAX + 1], links[LINKS][URL], cur[URL], hist[16][URL];
-static int nlinks, col, row, nhist, quit;
+static int nlinks, nhist;
 static char imgs[8][URL];
 static int nimgs, blen;
-static u64 pkt[(6 + 1024) * 2] __attribute__((aligned(64)));
-
-/* copy a 64x64 picture straight into the screen memory */
-static void blit(int x, int y) {
-    pkt[0] = 4 | (1ULL << 60); pkt[1] = 0xE;
-    pkt[2] = 10ULL << 48; pkt[3] = 0x50;
-    pkt[4] = ((u64)x << 32) | ((u64)y << 48); pkt[5] = 0x51;
-    pkt[6] = 64 | (64ULL << 32); pkt[7] = 0x52;
-    pkt[8] = 0; pkt[9] = 0x53;
-    pkt[10] = 1024 | (1ULL << 15) | (2ULL << 58); pkt[11] = 0;
-    FlushCache(0);
-    dma_channel_send_normal(DMA_CHANNEL_GIF, pkt, 6 + 1024, 0, 0);
-    dma_channel_wait(DMA_CHANNEL_GIF, 0);
-}
+static u64 pkt[12 + 640 * 64 / 2] __attribute__((aligned(64)));
 
 /* case-insensitive strstr */
 static char *findi(char *s, const char *find) {
@@ -59,71 +49,128 @@ static char *findi(char *s, const char *find) {
     return NULL;
 }
 
-#define BG    0x201810
-#define BAR   0x804000
+/* ---- GUI: draw into fb[], then copy it to the screen ---- */
+#define W 640
+#define H 448
+#define TOP 48
+#define BOT 416
+#define WIDTH 592
+#define ITEMS 8000
+#define TEXT  (128*1024)
+#define IW 160
+#define IH 120
+
 #define WHITE 0xFFFFFF
-#define YELL  0x00E0FF
+#define BLACK 0x101010
+#define GREY  0xD8D8D8
+#define LINKC 0xCC2200
+#define BOLDC 0x000000
+#define HEADC 0x202020
 
-static void bar(const char *text) {
-    scr_setbgcolor(BAR);
-    scr_setfontcolor(WHITE);
-    scr_printf(" %-77.77s\n", text);
-    scr_setbgcolor(BG);
+typedef struct { short x, link, img, scale; int y, text; u32 color; } Item;
+static Item items[ITEMS];
+static char text[TEXT];
+static int nitems, ntext, scroll, px = 320, py = 224, editing;
+static char addr[URL], msg[80];
+static u32 fb[W * H], thumbs[8][IW * IH];
+
+static void rect(int x, int y, int w, int h, u32 c) {
+    for (int j = y < 0 ? 0 : y; j < y + h && j < H; j++)
+        for (int i = x < 0 ? 0 : x; i < x + w && i < W; i++) fb[j * W + i] = c;
 }
 
-static void screen(void) {
-    char title[URL + 16];
-    scr_setbgcolor(BG);
-    scr_clear();
-    snprintf(title, sizeof(title), "PS2 Browser | %s", cur[0] ? cur : "Home");
-    bar(title);
-    scr_printf("\n");
-}
-
-static char key(void) {
-    char c;
-    while (!PS2KbdRead(&c)) usleep(10000);
-    return c;
-}
-
-static void readline(char *s, int max) {
-    int n = 0;
-    for (;;) {
-        char c = key();
-        if (c == '\n' || c == '\r') break;
-        if (c == 7 || c == 8 || c == 127) {
-            if (n) { n--; scr_printf("\r> %.*s  ", n > 70 ? 70 : n, s + (n > 70 ? n - 70 : 0));
-                     scr_printf("\r> %.*s", n > 70 ? 70 : n, s + (n > 70 ? n - 70 : 0)); }
-        } else if (c >= 32 && c < 127 && n < max - 1) {
-            s[n++] = c;
-            scr_printf("%c", c);
+/* clip0..clip1 keeps page text out of the toolbar */
+static void draw(int x, int y, const char *s, u32 c, int sc, int clip0, int clip1) {
+    for (; *s; s++, x += 8 * sc)
+        for (int j = 0; j < 16 * sc; j++) {
+            if (y + j < clip0 || y + j >= clip1) continue;
+            int bits = font8x8_basic[*s & 127][j / (2 * sc)];
+            for (int i = 0; i < 8 * sc; i++)
+                if ((bits >> (i / sc) & 1) && x + i >= 0 && x + i < W) fb[(y + j) * W + x + i] = c;
         }
+}
+
+static void paint(void) {
+    rect(0, 0, W, H, WHITE);
+    for (int n = 0; n < nitems; n++) {
+        Item *it = &items[n];
+        int y = TOP + it->y - scroll;
+        if (y >= BOT || y + IH < TOP) continue;
+        if (it->img) {
+            for (int j = 0; j < IH; j++)
+                if (y + j >= TOP && y + j < BOT)
+                    memcpy(&fb[(y + j) * W + 24 + it->x], &thumbs[it->img - 1][j * IW], IW * 4);
+            continue;
+        }
+        const char *s = text + it->text;
+        draw(24 + it->x, y, s, it->color, it->scale, TOP, BOT);
+        if (it->link && y + 15 >= TOP && y + 15 < BOT) rect(24 + it->x, y + 15, 8 * strlen(s), 1, it->color);
     }
-    s[n] = 0;
-    scr_printf("\n");
+    /* toolbar */
+    rect(0, 0, W, TOP - 4, GREY);
+    rect(24, 16, 48, 22, WHITE);
+    draw(32, 19, "<--", nhist ? BLACK : 0x909090, 1, 0, H);
+    rect(80, 16, 536, 22, WHITE);
+    if (editing) rect(80, 36, 536, 2, LINKC);
+    const char *a = editing ? addr : cur[0] ? cur : "Search or type URL";
+    int len = strlen(a);
+    char shown[68];
+    snprintf(shown, sizeof(shown), "%.65s%s", editing && len > 65 ? a + len - 65 : a, editing ? "_" : "");
+    draw(88, 19, shown, BLACK, 1, 0, H);
+    rect(0, BOT, W, H - BOT, GREY);
+    draw(24, BOT + 1, msg, BLACK, 1, 0, H);
+}
+
+static void present(void) {
+    u32 under[12 * 12];
+    paint();
+    if (px > W - 12) px = W - 12;
+    if (py > H - 12) py = H - 12;
+    for (int j = 0; j < 12; j++)
+        for (int i = 0; i < 12; i++) {
+            under[j * 12 + i] = fb[(py + j) * W + px + i];
+            if (i <= j && i + j < 16) fb[(py + j) * W + px + i] = (i == 0 || i == j || i + j == 15) ? 0xFFFFFF : 0x000000;
+        }
+    for (int y = 0; y < H; y += 64) {
+        int qwc = W * 64 / 4;
+        pkt[0] = 4 | (1ULL << 60); pkt[1] = 0xE;
+        pkt[2] = 10ULL << 48; pkt[3] = 0x50;
+        pkt[4] = (u64)y << 48; pkt[5] = 0x51;
+        pkt[6] = W | (64ULL << 32); pkt[7] = 0x52;
+        pkt[8] = 0; pkt[9] = 0x53;
+        pkt[10] = qwc | (1ULL << 15) | (2ULL << 58); pkt[11] = 0;
+        memcpy(&pkt[12], &fb[y * W], W * 64 * 4);
+        FlushCache(0);
+        dma_channel_send_normal(DMA_CHANNEL_GIF, pkt, 6 + qwc, 0, 0);
+        dma_channel_wait(DMA_CHANNEL_GIF, 0);
+    }
+    for (int j = 0; j < 12; j++) memcpy(&fb[(py + j) * W + px], &under[j * 12], 48);
+}
+
+static void status(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, 74, fmt, ap);
+    va_end(ap);
+    present();
+}
+
+/* ---- page layout ---- */
+static int col, docy, lineh = 18;
+
+static Item *add(void) {
+    if (nitems == ITEMS) return NULL;
+    Item *it = &items[nitems++];
+    memset(it, 0, sizeof(*it));
+    it->x = col;
+    it->y = docy;
+    return it;
 }
 
 static void newline(void) {
-    scr_printf("\n");
+    docy += lineh;
+    lineh = 18;
     col = 0;
-    if (++row >= 22 && !quit) {
-        bar("Enter: next page    q: stop");
-        if (key() == 'q') quit = 1;
-        screen();
-        row = 0;
-    }
-}
-
-static void word(const char *w) {
-    int n = strlen(w);
-    if (quit || !n) return;
-    if (col && col + n + 1 > 76) newline();
-    if (quit) return;
-    if (col) scr_printf(" ");
-    scr_setfontcolor(w[0] == '[' ? YELL : WHITE);
-    scr_printf("%s", w);
-    scr_setfontcolor(WHITE);
-    col += n + (col ? 1 : 0);
 }
 
 static WOLFSSL_CTX *ctx;
@@ -144,7 +191,9 @@ static void resolve(const char *h, char *out) {
     char host[URL], *p;
     if (!strncmp(h, "http://", 7) || !strncmp(h, "https://", 8)) { snprintf(out, URL, "%s", h); return; }
     if (!strncmp(h, "//", 2)) { snprintf(out, URL, "%.*s%s", (int)strcspn(cur, "/"), cur, h); return; }
+    if (h[0] == '?' || !h[0]) { snprintf(out, URL, "%.*s%.300s", (int)strcspn(cur, "?"), cur, h); return; }
     snprintf(host, URL, "%s", cur);
+    host[strcspn(host, "?")] = 0;
     int skip = !strncmp(host, "https://", 8) ? 8 : 7;
     p = strchr(host + skip, '/');
     if (h[0] == '/') { if (p) *p = 0; snprintf(out, URL, "%.200s%.300s", host, h); return; }
@@ -153,70 +202,254 @@ static void resolve(const char *h, char *out) {
     snprintf(out, URL, "%.200s/%.300s", host, h);
 }
 
-static void render(char *s) {
-    char w[72], tag[700];
-    int n = 0, skip = 0;
-    nlinks = nimgs = col = row = quit = 0;
-    screen();
-    while (*s && !quit) {
-        if (*s == '<') {
-            if (!strncmp(s, "<!--", 4)) { char *e = strstr(s, "-->"); if (!e) break; s = e + 3; continue; }
-            int t = 0;
-            for (s++; *s && *s != '>'; s++) if (t < (int)sizeof(tag) - 1) tag[t++] = *s;
-            tag[t] = 0;
-            if (*s) s++;
-            w[n] = 0; word(w); n = 0;
-            if (!strncasecmp(tag, "script", 6) || !strncasecmp(tag, "style", 5)) skip = 1;
-            else if (!strncasecmp(tag, "/script", 7) || !strncasecmp(tag, "/style", 6)) skip = 0;
-            else if (!skip && tolower((unsigned char)tag[0]) == 'a' && isspace((unsigned char)tag[1])) {
-                char *h = findi(tag, "href=");
-                if (h && nlinks < LINKS) {
-                    char q = h[5], href[URL];
-                    int quoted = (q == '"' || q == '\''), i = 0;
-                    for (h += 5 + quoted; *h && i < URL - 1 && (quoted ? *h != q : !isspace((unsigned char)*h)); h++) {
-                        href[i++] = *h;
-                        if (!strncmp(h, "&amp;", 5)) h += 4;
-                    }
-                    href[i] = 0;
-                    resolve(href, links[nlinks++]);
-                    char num[8];
-                    snprintf(num, 8, "[%d]", nlinks);
-                    word(num);
-                }
-            } else if (!skip && !strncasecmp(tag, "img", 3)) {
-                char *h = findi(tag, "src=");
-                if (h && nimgs < 8) {
-                    char q = h[4], src[URL];
-                    int quoted = (q == '"' || q == '\''), i = 0;
-                    for (h += 4 + quoted; *h && i < URL - 1 && (quoted ? *h != q : !isspace((unsigned char)*h)); h++) src[i++] = *h;
-                    src[i] = 0;
-                    if (strncmp(src, "data:", 5)) resolve(src, imgs[nimgs++]);
-                }
-            } else if (strchr("pPbBdDhHlLtTuUoO/", tag[0])) {
-                const char *m = tag + (tag[0] == '/');
-                if (!strncasecmp(m, "p", 1) || !strncasecmp(m, "br", 2) || !strncasecmp(m, "div", 3) ||
-                    !strncasecmp(m, "li", 2) || !strncasecmp(m, "tr", 2) || tolower((unsigned char)m[0]) == 'h')
-                    if (col) newline();
+/* ---- HTML ---- */
+
+static int gap, blank, color = BLACK;
+
+/* put text on the line; gap means there was white space before it */
+static void word(const char *w) {
+    int n = strlen(w), sc = color == HEADC ? 2 : 1, sp;
+    if (!n) return;
+    sp = gap && col ? 8 * sc : 0;
+    if (col && col + 8 * sc * n + sp > WIDTH) { newline(); sp = 0; }
+    col += sp;
+    Item *it = ntext + n + 1 <= TEXT ? add() : NULL;
+    if (it) {
+        it->text = ntext;
+        it->color = color;
+        it->scale = sc;
+        it->link = color == LINKC ? nlinks : 0;
+        memcpy(text + ntext, w, n + 1);
+        ntext += n + 1;
+    }
+    col += 8 * sc * n;
+    if (16 * sc + 2 > lineh) lineh = 16 * sc + 2;
+    gap = blank = 0;
+}
+
+/* end the line, and with space set also leave one empty line */
+static void endline(int space) {
+    if (col) newline();
+    if (space && !blank) { newline(); blank = 1; }
+    gap = 0;
+}
+
+/* one character (entity or UTF-8) as a number; moves *s past it */
+static unsigned decode(const char **s) {
+    static const struct { const char *name; unsigned cp; } ent[] = {
+        {"amp", '&'}, {"lt", '<'}, {"gt", '>'}, {"quot", '"'}, {"apos", '\''}, {"nbsp", ' '},
+        {"ndash", 0x2013}, {"mdash", 0x2014}, {"lsquo", 0x2018}, {"rsquo", 0x2019},
+        {"ldquo", 0x201C}, {"rdquo", 0x201D}, {"hellip", 0x2026}, {"bull", 0x2022},
+        {"middot", 0xB7}, {"copy", 0xA9}, {"reg", 0xAE}, {"times", 0xD7}
+    };
+    const unsigned char *p = (const unsigned char *)*s;
+    unsigned cp = *p++;
+    if (cp == '&') {
+        const char *q = (const char *)p;
+        if (*q == '#') {
+            int hex = (q[1] | 32) == 'x';
+            char *end;
+            unsigned long v = strtoul(q + 1 + hex, &end, hex ? 16 : 10);
+            if (end != q + 1 + hex) { *s = end + (*end == ';'); return v; }
+        }
+        for (unsigned i = 0; i < sizeof(ent) / sizeof(ent[0]); i++) {
+            size_t n = strlen(ent[i].name);
+            if (!strncmp(q, ent[i].name, n) && q[n] == ';') { *s = q + n + 1; return ent[i].cp; }
+        }
+    } else if (cp >= 0xC2 && cp <= 0xF4) {
+        int more = cp >= 0xF0 ? 3 : cp >= 0xE0 ? 2 : 1, i = 0;
+        unsigned v = cp & (0x3F >> more);
+        while (i < more && (p[i] & 0xC0) == 0x80) v = (v << 6) | (p[i++] & 0x3F);
+        if (i == more) { cp = v; p += more; }
+    }
+    *s = (const char *)p;
+    return cp;
+}
+
+/* the screen font is ASCII: find the closest thing */
+static const char *ascii(unsigned cp) {
+    static const char latin[] = "AAAAAAACEEEEIIIIDNOOOOOxOUUUUYPsaaaaaaaceeeeiiiidnooooo/ouuuuypy";
+    static char one[2];
+    if (cp == 0x2018 || cp == 0x2019) return "'";
+    if (cp == 0x201C || cp == 0x201D) return "\"";
+    if (cp == 0x2013) return "-";
+    if (cp == 0x2014) return "--";
+    if (cp == 0x2026) return "...";
+    if (cp == 0x2022 || cp == 0xB7) return "*";
+    if (cp == 0xA9) return "(c)";
+    if (cp == 0xAE) return "(R)";
+    if (cp == 0x20AC) return "EUR";
+    if (cp == 0xA3) return "GBP";
+    if (cp == 0xD7) return "x";
+    one[0] = cp >= 0xC0 && cp <= 0xFF ? latin[cp - 0xC0] : cp >= 32 && cp < 127 ? cp : 0;
+    return one;
+}
+
+/* value of attribute name inside a tag; returns 0 if it is not there */
+static int attr(const char *t, const char *name, char *out, int max) {
+    while (*t && !isspace((unsigned char)*t)) t++;
+    while (*t) {
+        while (isspace((unsigned char)*t) || *t == '/') t++;
+        const char *k = t;
+        while (*t && *t != '=' && *t != '/' && !isspace((unsigned char)*t)) t++;
+        int klen = t - k, i = 0;
+        while (isspace((unsigned char)*t)) t++;
+        const char *v = t, *end = t;
+        if (*t == '=') {
+            for (t++; isspace((unsigned char)*t); t++);
+            char q = (*t == '"' || *t == '\'') ? *t++ : 0;
+            for (v = t; *t && (q ? *t != q : !isspace((unsigned char)*t)); t++);
+            end = t;
+            if (q && *t) t++;
+        } else if (!klen && *t) t++;
+        if (klen == (int)strlen(name) && !strncasecmp(k, name, klen)) {
+            while (v < end && i < max - 1) {
+                if (*v == '&') {
+                    unsigned cp = decode(&v);
+                    if (cp < 128) out[i++] = cp;
+                } else out[i++] = *v++;
             }
-            continue;
-        }
-        char c = *s++;
-        if (skip) continue;
-        if (c == '&') {
-            if (!strncmp(s, "amp;", 4)) s += 4;
-            else if (!strncmp(s, "lt;", 3)) { c = '<'; s += 3; }
-            else if (!strncmp(s, "gt;", 3)) { c = '>'; s += 3; }
-            else if (!strncmp(s, "quot;", 5)) { c = '"'; s += 5; }
-            else if (!strncmp(s, "nbsp;", 5)) { c = ' '; s += 5; }
-        }
-        if (isspace((unsigned char)c)) { w[n] = 0; word(w); n = 0; }
-        else if ((unsigned char)c >= 32 && (unsigned char)c < 127) {
-            w[n++] = c;
-            if (n == 70) { w[n] = 0; word(w); n = 0; }
+            out[i] = 0;
+            return 1;
         }
     }
-    w[n] = 0; word(w);
-    scr_printf("\n");
+    return 0;
+}
+
+static int in(const char *name, const char *list) {
+    char k[16];
+    snprintf(k, sizeof(k), " %s ", name);
+    return strstr(list, k) != NULL;
+}
+
+static void render(char *s) {
+    char w[72], tag[1024], name[12], val[URL];
+    int n = 0, pre = 0, link = 0, bold = 0, head = 0, depth = 0, cell = 0;
+    int list[8] = {0};   /* 0 = bullets, else next number */
+    nlinks = nimgs = col = gap = 0;
+    nitems = ntext = docy = 0;
+    lineh = 18;
+    memset(thumbs, 0xEE, sizeof(thumbs));
+    blank = 1;
+    color = BLACK;
+#define FLUSH() do { w[n] = 0; word(w); n = 0; } while (0)
+    while (*s) {
+        if (*s == '<' && (isalpha((unsigned char)s[1]) || s[1] == '/' || s[1] == '!' || s[1] == '?')) {
+            if (!strncmp(s, "<!--", 4)) { char *e = strstr(s + 4, "-->"); if (!e) break; s = e + 3; continue; }
+            int t = 0, i = 0;
+            char q = 0, last = 0;
+            for (s++; *s && (q || *s != '>'); s++) {
+                if (q) { if (*s == q) q = 0; }
+                else if (last == '=' && (*s == '"' || *s == '\'')) q = *s;
+                if (!isspace((unsigned char)*s)) last = *s;
+                if (t < (int)sizeof(tag) - 1) tag[t++] = *s;
+            }
+            tag[t] = 0;
+            if (*s) s++;
+            int close = tag[0] == '/';
+            for (const char *m = tag + close; isalnum((unsigned char)*m) && i < (int)sizeof(name) - 1; m++)
+                name[i++] = tolower((unsigned char)*m);
+            name[i] = 0;
+            if (!i) continue;
+            FLUSH();
+
+            if (!close && in(name, " script style svg template iframe ")) {
+                if (t && tag[t - 1] == '/') continue;
+                char end[16];
+                snprintf(end, sizeof(end), "</%s", name);
+                char *e = findi(s, end);
+                if (!e) break;
+                s = e;
+            } else if (!strcmp(name, "title")) {
+                endline(0);
+                head = !close;
+            } else if (name[0] == 'h' && name[1] >= '1' && name[1] <= '6' && !name[2]) {
+                endline(1);
+                head = !close;
+            } else if (!strcmp(name, "a")) {
+                link = 0;
+                if (!close && nlinks < LINKS && attr(tag, "href", val, URL) && val[0] != '#'
+                    && strncasecmp(val, "javascript:", 11) && strncasecmp(val, "mailto:", 7)) {
+                    val[strcspn(val, "#")] = 0;
+                    resolve(val, links[nlinks++]);
+                    link = 1;
+                }
+            } else if (!strcmp(name, "img")) {
+                if (nimgs < 8 && attr(tag, "src", val, URL) && strncmp(val, "data:", 5)) {
+                    resolve(val, imgs[nimgs++]);
+                    brk(0);
+                    Item *it = add();
+                    if (it) { it->img = nimgs; it->link = link ? nlinks : 0; }
+                    lineh = IH + 4;
+                    blank = 0;
+                    newline();
+                } else if (attr(tag, "alt", val, 60) && val[0]) {
+                    color = link ? LINKC : BLACK;
+                    word(val);
+                }
+            } else if (in(name, " b strong em i ")) {
+                bold = !close;
+            } else if (!strcmp(name, "br")) {
+                if (col) newline();
+                else if (!blank) { newline(); blank = 1; }
+                gap = 0;
+            } else if (!strcmp(name, "hr")) {
+                endline(0);
+                word("----------------------------------------------------------------------------");
+                endline(0);
+            } else if (in(name, " ul ol ")) {
+                endline(!depth);
+                if (close) { if (depth) depth--; }
+                else if (depth < 7) list[++depth] = name[0] == 'o';
+            } else if (!strcmp(name, "li")) {
+                if (!close) {
+                    endline(0);
+                    for (int j = 1; j < depth; j++) col += 16;
+                    char mark[12] = "*";
+                    if (list[depth]) snprintf(mark, sizeof(mark), "%d.", list[depth]++);
+                    gap = 0;
+                    color = BLACK;
+                    word(mark);
+                    gap = 1;
+                }
+            } else if (!strcmp(name, "pre")) {
+                endline(1);
+                pre = !close;
+                if (pre && *s == '\n') s++;
+            } else if (!strcmp(name, "tr")) {
+                endline(0);
+                cell = 0;
+            } else if (in(name, " td th ")) {
+                bold = !close && name[1] == 'h';
+                if (!close && cell++) { gap = 1; color = BLACK; word("|"); gap = 1; }
+            } else if (in(name, " p blockquote table form dl ")) {
+                endline(1);
+            } else if (in(name, " div section article header footer nav main aside dt dd caption figure figcaption ")) {
+                endline(0);
+            }
+            color = link ? LINKC : head ? HEADC : bold ? BOLDC : BLACK;
+            continue;
+        }
+        const char *p = s;
+        unsigned cp = decode(&p);
+        s = (char *)p;
+        if (pre && (cp == '\n' || cp == '\t')) {
+            FLUSH();
+            if (cp == '\n') { newline(); blank = 0; }
+            else do w[n++] = ' '; while ((col / 8 + n) % 8);
+            FLUSH();
+        } else if (!pre && cp < 128 && isspace(cp)) {
+            FLUSH();
+            gap = 1;
+        } else {
+            for (const char *r = ascii(cp); *r; r++) {
+                w[n++] = *r;
+                if (n == 70 || (pre && col / 8 + n >= 72)) FLUSH();
+            }
+        }
+    }
+    FLUSH();
+#undef FLUSH
 }
 
 /* returns body, or NULL after printing why */
@@ -233,9 +466,9 @@ static char *fetch(void) {
         if (!path) path = "/";
         char *c = strchr(host, ':');
         if (c) { *c = 0; port = atoi(c + 1); }
-        scr_printf("Loading %.60s ...\n", cur);
+        status("Loading %.60s ...", cur);
         struct hostent *he = gethostbyname(host);
-        if (!he) { scr_printf("Cannot find that site\n"); return NULL; }
+        if (!he) { status("Cannot find that site"); return NULL; }
         struct sockaddr_in a;
         memset(&a, 0, sizeof(a));
         a.sin_family = AF_INET;
@@ -243,7 +476,7 @@ static char *fetch(void) {
         memcpy(&a.sin_addr, he->h_addr_list[0], 4);
         s = socket(AF_INET, SOCK_STREAM, 0);
         if (s < 0 || connect(s, (struct sockaddr *)&a, sizeof(a)) < 0) {
-            scr_printf("Connection failed\n");
+            status("Connection failed");
             if (s >= 0) disconnect(s);
             return NULL;
         }
@@ -251,14 +484,14 @@ static char *fetch(void) {
                      "Accept-Encoding: identity\r\nConnection: close\r\n\r\n", path, host);
         if (tls) {
             ssl = wolfSSL_new(ctx);
-            if (!ssl) { scr_printf("HTTPS setup failed\n"); disconnect(s); return NULL; }
+            if (!ssl) { status("HTTPS setup failed"); disconnect(s); return NULL; }
 #ifdef HAVE_SNI
             wolfSSL_UseSNI(ssl, WOLFSSL_SNI_HOST_NAME, host, strlen(host));
 #endif
             wolfSSL_SetIOReadCtx(ssl, &s);
             wolfSSL_SetIOWriteCtx(ssl, &s);
             if (wolfSSL_connect(ssl) != WOLFSSL_SUCCESS) {
-                scr_printf("Secure connection error %d\n", wolfSSL_get_error(ssl, 0));
+                status("Secure connection error %d", wolfSSL_get_error(ssl, 0));
                 wolfSSL_free(ssl);
                 disconnect(s);
                 return NULL;
@@ -273,7 +506,7 @@ static char *fetch(void) {
         disconnect(s);
         page[len] = 0;
         char *body = strstr(page, "\r\n\r\n");
-        if (!body) { scr_printf("Bad reply from server\n"); return NULL; }
+        if (!body) { status("Bad reply from server"); return NULL; }
         *body = 0;
         body += 4;
         char *loc = findi(page, "\r\nLocation:");
@@ -285,7 +518,7 @@ static char *fetch(void) {
         resolve(to, next);
         strcpy(cur, next);
     }
-    scr_printf("Too many redirects\n");
+    status("Too many redirects");
     return NULL;
 }
 
@@ -297,29 +530,6 @@ static void search(const char *q) {
         else n += snprintf(cur + n, URL - n, "%%%02X", (unsigned char)*q);
     }
     cur[n] = 0;
-}
-
-static void pictures(void) {
-    char old[URL];
-    int y, shown = 0;
-    strcpy(old, cur);
-    screen();
-    for (int i = 0; i < 9; i++) scr_printf("\n");
-    y = (scr_getY() - 9) * 8;
-    for (int i = 0; i < nimgs; i++) {
-        int w, h, c;
-        strcpy(cur, imgs[i]);
-        unsigned char *body = (unsigned char *)fetch(), *px;
-        if (!body || !(px = stbi_load_from_memory(body, blen, &w, &h, &c, 4))) continue;
-        u32 *out = (u32 *)&pkt[12];
-        for (int j = 0; j < 64; j++)
-            for (int k = 0; k < 64; k++)
-                memcpy(&out[j * 64 + k], px + ((j * h / 64) * w + k * w / 64) * 4, 4);
-        stbi_image_free(px);
-        blit(8 + shown++ * 72, y);
-    }
-    strcpy(cur, old);
-    scr_printf("Pictures shown: %d of %d\n", shown, nimgs);
 }
 
 static int network(void) {
@@ -337,8 +547,182 @@ static int network(void) {
     return 0;
 }
 
+static void load(void) {
+    static char old[URL];
+    char *body = fetch();
+    if (!body) return;
+    scroll = 0;
+    render(body);
+    strcpy(old, cur);
+    status("Loading pictures...");
+    for (int i = 0; i < nimgs; i++) {
+        int w, h, c;
+        strcpy(cur, imgs[i]);
+        unsigned char *b = (unsigned char *)fetch(), *p;
+        strcpy(cur, old);
+        if (!b || !(p = stbi_load_from_memory(b, blen, &w, &h, &c, 4))) continue;
+        int tw = IW, th = h * IW / w;
+        if (th > IH) { th = IH; tw = w * IH / h; }
+        for (int j = 0; j < th; j++)
+            for (int k = 0; k < tw; k++)
+                memcpy(&thumbs[i][j * IW + k], p + ((j * h / th) * w + k * w / tw) * 4, 4);
+        stbi_image_free(p);
+        present();
+    }
+    status("Done");
+}
+
+static void visit(const char *to) {
+    static char next[URL];
+    snprintf(next, URL, "%s", to);
+    if (cur[0]) {
+        if (nhist == 16) { memmove(hist[0], hist[1], 15 * URL); nhist--; }
+        strcpy(hist[nhist++], cur);
+    }
+    strcpy(cur, next);
+    load();
+}
+
+static void back(void) {
+    if (!nhist) return;
+    strcpy(cur, hist[--nhist]);
+    load();
+}
+
+static void go(void) {
+    static char to[URL];
+    editing = 0;
+    if (!addr[0]) return;
+    if (strstr(addr, "://")) snprintf(to, URL, "%s", addr);
+    else if (strchr(addr, ' ') || !strchr(addr, '.')) {
+        static char keep[URL];
+        strcpy(keep, cur);
+        search(addr);
+        strcpy(to, cur);
+        strcpy(cur, keep);
+    } else snprintf(to, URL, "http://%.500s", addr);
+    visit(to);
+}
+
+/* link number under the pointer, or 0 */
+static int hover(void) {
+    if (py < TOP || py >= BOT) return 0;
+    for (int n = 0; n < nitems; n++) {
+        Item *it = &items[n];
+        if (!it->link) continue;
+        int x = 24 + it->x, y = TOP + it->y - scroll;
+        int w = it->img ? IW : 8 * it->scale * (int)strlen(text + it->text);
+        int h = it->img ? IH : 16 * it->scale;
+        if (px >= x && px < x + w && py >= y && py < y + h) return it->link;
+    }
+    return 0;
+}
+
+static void scroll_by(int move) {
+    int max = docy + lineh - (BOT - TOP);
+    scroll += move;
+    if (scroll > max) scroll = max;
+    if (scroll < 0) scroll = 0;
+}
+
+static void click(void) {
+    int link = hover();
+    if (py >= 16 && py < 38 && px >= 24 && px < 72) { editing = 0; back(); }
+    else if (py >= 16 && py < 38 && px >= 80 && px < 616) { editing = 1; addr[0] = 0; }
+    else if (link) { editing = 0; visit(links[link - 1]); }
+}
+
+/* USB key code to character, US layout; 0 if it does not type anything */
+static char typed(int k, int shift) {
+    static const char plain[] = "abcdefghijklmnopqrstuvwxyz1234567890\n\033\b\t -=[]\\#;'`,./";
+    static const char upper[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ!@#$%^&*()\n\033\b\t _+{}|~:\"~<>?";
+    if (k >= 4 && k <= 56) return (shift ? upper : plain)[k - 4];
+    if (k == 88) return '\n';  /* keypad Enter */
+    return 0;
+}
+
+static char padbuf[256] __attribute__((aligned(64)));
+
+static void browse(void) {
+    unsigned last = 0;
+    int analog = 0, over = 0, arrows = 0, shift = 0, speed = 3;
+    for (;;) {
+        int dirty = 0, n;
+        unsigned down = 0, held = 0;
+        kbd_rawkey k;
+        struct padButtonStatus b;
+        int st = padGetState(0, 0);
+        if (st == PAD_STATE_STABLE || st == PAD_STATE_FINDCTP1) {
+            if (!analog) { padSetMainMode(0, 0, PAD_MMODE_DUALSHOCK, PAD_MMODE_LOCK); analog = 1; }
+            else if (padRead(0, 0, &b)) {
+                held = 0xffff ^ b.btns;
+                down = held & ~last;
+                last = held;
+                if ((b.mode >> 4) == 7) {
+                    int dx = b.ljoy_h - 128, dy = b.ljoy_v - 128;
+                    if (abs(dx) > 64) { px += dx / 12; dirty = 1; }
+                    if (abs(dy) > 64) { py += dy / 12; dirty = 1; }
+                }
+            }
+        }
+        if (held & PAD_LEFT) { px -= 6; dirty = 1; }
+        if (held & PAD_RIGHT) { px += 6; dirty = 1; }
+        int move = 0;
+        if (held & PAD_UP) move = -24;
+        if (held & PAD_DOWN) move = 24;
+        if (down & PAD_L1) move = -(BOT - TOP - 24);
+        if (down & PAD_R1) move = BOT - TOP - 24;
+        if (down & PAD_TRIANGLE) { editing = 1; addr[0] = 0; dirty = 1; }
+        if (down & PAD_CIRCLE) { editing = 0; back(); dirty = 1; }
+        if (down & PAD_CROSS) { click(); dirty = 1; }
+        while (PS2KbdReadRaw(&k) > 0) {
+            int on = k.state == PS2KBD_RAWKEY_DOWN, bit = 0;
+            if (k.key == 0xE1) shift = on ? shift | 1 : shift & ~1;
+            if (k.key == 0xE5) shift = on ? shift | 2 : shift & ~2;
+            if (k.key >= 0x4F && k.key <= 0x52) bit = 1 << (k.key - 0x4F);  /* right left down up */
+            arrows = on ? arrows | bit : arrows & ~bit;
+            if (!on || bit) continue;
+            dirty = 1;
+            if (k.key == 0x3A) click();                                  /* F1 */
+            else if (k.key == 0x3D) { editing = 1; addr[0] = 0; }        /* F4 */
+            else if (k.key == 0x3E) { editing = 0; back(); }             /* F5 */
+            else if (k.key == 0x4B) move = -(BOT - TOP - 24);            /* Page Up */
+            else if (k.key == 0x4E) move = BOT - TOP - 24;               /* Page Down */
+            else {
+                char c = typed(k.key, shift);
+                if (!c) continue;
+                if (!editing) { editing = 1; addr[0] = 0; if (c == '\n') continue; }
+                n = strlen(addr);
+                if (c == '\n') go();
+                else if (c == 27) editing = 0;
+                else if (c == '\b') { if (n) addr[n - 1] = 0; }
+                else if (c >= 32 && n < URL - 8) { addr[n] = c; addr[n + 1] = 0; }
+            }
+        }
+        /* held arrows move the pointer, faster the longer they are held */
+        if (arrows) {
+            if (arrows & 1) px += speed;
+            if (arrows & 2) px -= speed;
+            if (arrows & 4) py += speed;
+            if (arrows & 8) py -= speed;
+            if (speed < 12) speed++;
+            dirty = 1;
+        } else speed = 3;
+        if (px < 0) px = 0;
+        if (py < 0) py = 0;
+        if (px > W - 12) px = W - 12;
+        if (py > H - 12) py = H - 12;
+        if (move) { scroll_by(move); dirty = 1; }
+        if (dirty) {
+            int link = hover();
+            if (link != over) { over = link; snprintf(msg, 74, "%s", link ? links[link - 1] : ""); }
+            present();
+        }
+        usleep(16000);
+    }
+}
+
 int main(void) {
-    char in[URL];
     SifInitRpc(0);
     while (!SifIopReset("", 0));
     while (!SifIopSync());
@@ -346,9 +730,14 @@ int main(void) {
     SifLoadFileInit();
     sbv_patch_enable_lmb();
     init_scr();
+    scr_setCursor(0);
     LOAD(dev9_irx); LOAD(netman_irx); LOAD(smap_irx); LOAD(usbd_irx); LOAD(kbd_irx);
+    SifLoadModule("rom0:SIO2MAN", 0, NULL);
+    SifLoadModule("rom0:PADMAN", 0, NULL);
+    padInit(0);
+    padPortOpen(0, 0, padbuf);
     PS2KbdInit();
-    PS2KbdSetReadmode(PS2KBD_READMODE_NORMAL);
+    PS2KbdSetReadmode(PS2KBD_READMODE_RAW);
     PS2KbdSetBlockingMode(PS2KBD_NONBLOCKING);
     scr_printf("Connecting to network");
     if (!network()) { scr_printf("\nNo network. Check the cable and restart.\n"); SleepThread(); }
@@ -360,32 +749,9 @@ int main(void) {
     wolfSSL_CTX_set_verify(ctx, WOLFSSL_VERIFY_NONE, 0);
     wolfSSL_CTX_SetIORecv(ctx, net_recv);
     wolfSSL_CTX_SetIOSend(ctx, net_send);
-    screen();
-    scr_printf("  Welcome! Type words to search, or an address.\n");
-    for (;;) {
-        scr_printf("\n");
-        bar("Search or URL | number: open link | b: back | i: pictures");
-        scr_setfontcolor(YELL);
-        scr_printf("> ");
-        readline(in, URL - 8);
-        if (!in[0]) continue;
-        if (!strcmp(in, "i")) { pictures(); continue; }
-        int num = atoi(in), back = !strcmp(in, "b");
-        char old[URL];
-        strcpy(old, cur);
-        if (back) {
-            if (!nhist) continue;
-            strcpy(cur, hist[--nhist]);
-        } else if (num > 0 && num <= nlinks && strspn(in, "0123456789") == strlen(in)) {
-            strcpy(cur, links[num - 1]);
-        } else if (strstr(in, "://")) strcpy(cur, in);
-        else if (strchr(in, ' ') || !strchr(in, '.')) search(in);
-        else snprintf(cur, URL, "http://%s", in);
-        if (!back && old[0]) {
-            if (nhist == 16) { memmove(hist[0], hist[1], 15 * URL); nhist--; }
-            strcpy(hist[nhist++], old);
-        }
-        char *body = fetch();
-        if (body) render(body);
-    }
+    static char home[] = "<h1>PS2 Browser</h1><p>Type words to search, or an address, then press Enter.</p>"
+        "<ul><li>Arrows: move pointer<li>F1: click<li>F4: new address<li>F5: back<li>Page Up/Down: scroll</ul>";
+    render(home);
+    present();
+    browse();
 }

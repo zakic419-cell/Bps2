@@ -14,6 +14,14 @@
 #include <netman.h>
 #include <ps2ip.h>
 #include <netdb.h>
+#include <dma.h>
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_NO_STDIO
+#define STBI_NO_HDR
+#define STBI_NO_LINEAR
+#define STBI_NO_THREAD_LOCALS
+#define STBI_MAX_DIMENSIONS 1024
+#include "stb_image.h"
 #include <wolfssl/options.h>
 #include <wolfssl/ssl.h>
 
@@ -26,6 +34,22 @@ IRX(dev9_irx) IRX(netman_irx) IRX(smap_irx) IRX(usbd_irx) IRX(kbd_irx)
 #define URL 512
 static char page[PAGE_MAX + 1], links[LINKS][URL], cur[URL], hist[16][URL];
 static int nlinks, col, row, nhist, quit;
+static char imgs[8][URL];
+static int nimgs, blen;
+static u64 pkt[(6 + 1024) * 2] __attribute__((aligned(64)));
+
+/* copy a 64x64 picture straight into the screen memory */
+static void blit(int x, int y) {
+    pkt[0] = 4 | (1ULL << 60); pkt[1] = 0xE;
+    pkt[2] = 10ULL << 48; pkt[3] = 0x50;
+    pkt[4] = ((u64)x << 32) | ((u64)y << 48); pkt[5] = 0x51;
+    pkt[6] = 64 | (64ULL << 32); pkt[7] = 0x52;
+    pkt[8] = 0; pkt[9] = 0x53;
+    pkt[10] = 1024 | (1ULL << 15) | (2ULL << 58); pkt[11] = 0;
+    FlushCache(0);
+    dma_channel_send_normal(DMA_CHANNEL_GIF, pkt, 6 + 1024, 0, 0);
+    dma_channel_wait(DMA_CHANNEL_GIF, 0);
+}
 
 /* case-insensitive strstr */
 static char *findi(char *s, const char *find) {
@@ -33,6 +57,27 @@ static char *findi(char *s, const char *find) {
     for (; *s; s++)
         if (!strncasecmp(s, find, n)) return s;
     return NULL;
+}
+
+#define BG    0x201810
+#define BAR   0x804000
+#define WHITE 0xFFFFFF
+#define YELL  0x00E0FF
+
+static void bar(const char *text) {
+    scr_setbgcolor(BAR);
+    scr_setfontcolor(WHITE);
+    scr_printf(" %-77.77s\n", text);
+    scr_setbgcolor(BG);
+}
+
+static void screen(void) {
+    char title[URL + 16];
+    scr_setbgcolor(BG);
+    scr_clear();
+    snprintf(title, sizeof(title), "PS2 Browser | %s", cur[0] ? cur : "Home");
+    bar(title);
+    scr_printf("\n");
 }
 
 static char key(void) {
@@ -62,9 +107,9 @@ static void newline(void) {
     scr_printf("\n");
     col = 0;
     if (++row >= 22 && !quit) {
-        scr_printf("-- Enter: more   q: stop --");
+        bar("Enter: next page    q: stop");
         if (key() == 'q') quit = 1;
-        scr_clear();
+        screen();
         row = 0;
     }
 }
@@ -74,7 +119,10 @@ static void word(const char *w) {
     if (quit || !n) return;
     if (col && col + n + 1 > 76) newline();
     if (quit) return;
-    scr_printf("%s%s", col ? " " : "", w);
+    if (col) scr_printf(" ");
+    scr_setfontcolor(w[0] == '[' ? YELL : WHITE);
+    scr_printf("%s", w);
+    scr_setfontcolor(WHITE);
     col += n + (col ? 1 : 0);
 }
 
@@ -108,8 +156,8 @@ static void resolve(const char *h, char *out) {
 static void render(char *s) {
     char w[72], tag[700];
     int n = 0, skip = 0;
-    nlinks = col = row = quit = 0;
-    scr_clear();
+    nlinks = nimgs = col = row = quit = 0;
+    screen();
     while (*s && !quit) {
         if (*s == '<') {
             if (!strncmp(s, "<!--", 4)) { char *e = strstr(s, "-->"); if (!e) break; s = e + 3; continue; }
@@ -134,6 +182,15 @@ static void render(char *s) {
                     char num[8];
                     snprintf(num, 8, "[%d]", nlinks);
                     word(num);
+                }
+            } else if (!skip && !strncasecmp(tag, "img", 3)) {
+                char *h = findi(tag, "src=");
+                if (h && nimgs < 8) {
+                    char q = h[4], src[URL];
+                    int quoted = (q == '"' || q == '\''), i = 0;
+                    for (h += 4 + quoted; *h && i < URL - 1 && (quoted ? *h != q : !isspace((unsigned char)*h)); h++) src[i++] = *h;
+                    src[i] = 0;
+                    if (strncmp(src, "data:", 5)) resolve(src, imgs[nimgs++]);
                 }
             } else if (strchr("pPbBdDhHlLtTuUoO/", tag[0])) {
                 const char *m = tag + (tag[0] == '/');
@@ -220,6 +277,7 @@ static char *fetch(void) {
         *body = 0;
         body += 4;
         char *loc = findi(page, "\r\nLocation:");
+        blen = len - (int)(body - page);
         if (!loc || !strchr("3", page[9])) return body;
         char to[URL], next[URL];
         for (loc += 11; *loc == ' '; loc++);
@@ -239,6 +297,29 @@ static void search(const char *q) {
         else n += snprintf(cur + n, URL - n, "%%%02X", (unsigned char)*q);
     }
     cur[n] = 0;
+}
+
+static void pictures(void) {
+    char old[URL];
+    int y, shown = 0;
+    strcpy(old, cur);
+    screen();
+    for (int i = 0; i < 9; i++) scr_printf("\n");
+    y = (scr_getY() - 9) * 8;
+    for (int i = 0; i < nimgs; i++) {
+        int w, h, c;
+        strcpy(cur, imgs[i]);
+        unsigned char *body = (unsigned char *)fetch(), *px;
+        if (!body || !(px = stbi_load_from_memory(body, blen, &w, &h, &c, 4))) continue;
+        u32 *out = (u32 *)&pkt[12];
+        for (int j = 0; j < 64; j++)
+            for (int k = 0; k < 64; k++)
+                memcpy(&out[j * 64 + k], px + ((j * h / 64) * w + k * w / 64) * 4, 4);
+        stbi_image_free(px);
+        blit(8 + shown++ * 72, y);
+    }
+    strcpy(cur, old);
+    scr_printf("Pictures shown: %d of %d\n", shown, nimgs);
 }
 
 static int network(void) {
@@ -279,10 +360,16 @@ int main(void) {
     wolfSSL_CTX_set_verify(ctx, WOLFSSL_VERIFY_NONE, 0);
     wolfSSL_CTX_SetIORecv(ctx, net_recv);
     wolfSSL_CTX_SetIOSend(ctx, net_send);
+    screen();
+    scr_printf("  Welcome! Type words to search, or an address.\n");
     for (;;) {
-        scr_printf("\nSearch, type a URL or link number, or b (back)\n> ");
+        scr_printf("\n");
+        bar("Search or URL | number: open link | b: back | i: pictures");
+        scr_setfontcolor(YELL);
+        scr_printf("> ");
         readline(in, URL - 8);
         if (!in[0]) continue;
+        if (!strcmp(in, "i")) { pictures(); continue; }
         int num = atoi(in), back = !strcmp(in, "b");
         char old[URL];
         strcpy(old, cur);

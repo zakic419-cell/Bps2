@@ -66,6 +66,7 @@ IRX(dev9_irx) IRX(netman_irx) IRX(smap_irx) IRX(usbd_irx) IRX(kbd_irx) IRX(audsr
 #define LINKS 1500
 #define URL 512
 static char *page, links[LINKS][URL], cur[URL], hist[16][URL];
+static void convert_mode(void);
 static int nlinks, nhist;
 static int opt_js = 1, opt_img = 1, opt_cookie = 1, opt_css = 1;
 static int keep_css, pagebg = 0xFFFFFF;   /* settings (F3 or START) */

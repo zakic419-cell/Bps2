@@ -15,6 +15,7 @@
 #include <ps2ip.h>
 #include <netdb.h>
 #include <dma.h>
+#include <graph.h>
 #include <libpad.h>
 #include <stdarg.h>
 #include "font8x8_basic.h"
@@ -90,9 +91,9 @@ static char *findi(char *s, const char *find) {
 #define IMG_RAM (6 * 1024 * 1024)
 
 #define WHITE 0xFFFFFF
-#define BLACK 0x101010
+#define BLACK 0x000000
 #define GREY  0xD8D8D8
-#define LINKC 0xCC2200
+#define LINKC 0x990000
 #define BOLDC 0x000000
 #define HEADC 0x202020
 
@@ -175,9 +176,9 @@ static void rect(int x, int y, int w, int h, u32 c) {
 /* clip0..clip1 keeps page text out of the toolbar */
 static void draw(int x, int y, const char *s, u32 c, int sc, int clip0, int clip1) {
     for (; *s; s++, x += 8 * sc)
-        for (int j = 0; j < 16 * sc; j++) {
+        for (int j = 0; j < 12 * sc; j++) {
             if (y + j < clip0 || y + j >= clip1) continue;
-            int bits = font8x8_basic[*s & 127][j / (2 * sc)];
+            int bits = font8x8_basic[*s & 127][j * 2 / (3 * sc)];
             for (int i = 0; i < 8 * sc; i++)
                 if ((bits >> (i / sc) & 1) && x + i >= 0 && x + i < W) fb[(y + j) * W + x + i] = c;
         }
@@ -203,8 +204,17 @@ static void paint(void) {
             continue;
         }
         const char *s = text + it->text;
+        if (it->link && !strncmp(links[it->link - 1], "form:", 5)) {
+            int bw = 8 * strlen(s), button = !strcmp(s, " Search ");
+            if (y - 3 >= TOP && y + 15 < BOT) {
+                rect(22 + it->x, y - 3, bw + 4, 18, 0x606060);
+                rect(24 + it->x, y - 1, bw, 14, button ? 0x404040 : WHITE);
+            }
+            draw(24 + it->x, y, s, button ? WHITE : 0x606060, 1, TOP, BOT);
+            continue;
+        }
         draw(24 + it->x, y, s, it->color, it->scale, TOP, BOT);
-        if (it->link && y + 15 >= TOP && y + 15 < BOT) rect(24 + it->x, y + 15, 8 * strlen(s), 1, it->color);
+        if (it->link && y + 11 >= TOP && y + 11 < BOT) rect(24 + it->x, y + 11, 8 * strlen(s), 1, it->color);
     }
     /* toolbar */
     rect(0, 0, W, TOP - 4, GREY);
@@ -270,7 +280,7 @@ static int check_stop(void) {
 }
 
 /* ---- page layout ---- */
-static int col, docy, lineh = 18;
+static int col, docy, lineh = 14;
 
 static Item *add(void) {
     if (nitems == ITEMS) return NULL;
@@ -289,7 +299,7 @@ static void newline(void) {
         for (int i = linestart; i < nitems; i++) items[i].x += (WIDTH - col) / 2;
     linestart = nitems;
     docy += lineh;
-    lineh = 18;
+    lineh = 14;
     col = 0;
 }
 
@@ -346,7 +356,7 @@ static void word(const char *w) {
         ntext += n + 1;
     }
     col += 8 * sc * n;
-    if (16 * sc + 2 > lineh) lineh = 16 * sc + 2;
+    if (12 * sc + 2 > lineh) lineh = 12 * sc + 2;
     gap = blank = 0;
 }
 
@@ -583,7 +593,7 @@ static void render(char *s) {
     formact[0] = formq[0] = 0;
     nlinks = col = gap = 0;
     nitems = ntext = docy = 0;
-    lineh = 18;
+    lineh = 14;
     blank = 1;
     color = BLACK;
     js_reset();
@@ -630,9 +640,9 @@ static void render(char *s) {
                 char *e = findi(s, end);
                 if (!e) break;
                 s = e;
-            } else if (!strcmp(name, "title")) {
-                endline(0);
-                head = !close;
+            } else if (!close && !strcmp(name, "title")) {
+                char *e = findi(s, "</title");
+                if (e) s = e;
             } else if (name[0] == 'h' && name[1] >= '1' && name[1] <= '6' && !name[2]) {
                 endline(1);
                 head = !close;
@@ -677,7 +687,12 @@ static void render(char *s) {
                              strchr(formact, '?') ? '&' : '?', field);
                     endline(0);
                     color = LINKC;
-                    word("[ Search here...              ]");
+                    char hint[40] = "Search...", label[80];
+                    attr(tag, "placeholder", hint, sizeof(hint));
+                    snprintf(label, sizeof(label), " %-34.34s", hint);
+                    word(label);
+                    gap = 1;
+                    word(" Search ");
                     color = BLACK;
                     endline(0);
                 }
@@ -1089,7 +1104,7 @@ static int hover(void) {
         if (!it->link) continue;
         int x = 24 + it->x, y = TOP + it->y - scroll;
         int w = it->img ? (int)thumbs[it->img - 1][0] : 8 * it->scale * (int)strlen(text + it->text);
-        int h = it->img ? (int)thumbs[it->img - 1][1] : 16 * it->scale;
+        int h = it->img ? (int)thumbs[it->img - 1][1] : 12 * it->scale;
         if (px >= x && px < x + w && py >= y && py < y + h) return it->link;
     }
     return 0;
@@ -1166,6 +1181,20 @@ static const char *target(void) {
     return hover() ? links[hover() - 1] : cur;
 }
 
+/* 480p: needs a component cable, stays black on the yellow one */
+static void toggle_480p(void) {
+    static int on;
+    on = !on;
+    if (on) {
+        graph_set_mode(GRAPH_MODE_NONINTERLACED, GRAPH_MODE_HDTV_480P, GRAPH_MODE_FRAME, GRAPH_DISABLE);
+        graph_set_screen(0, 0, W, H);
+        graph_set_bgcolor(0, 0, 0);
+        graph_set_framebuffer_filtered(0, W, GS_PSM_32, 0, 0);
+        graph_enable_output();
+    } else
+        graph_initialize(0, W, H, GS_PSM_32, 0, 0);
+}
+
 static void browse(void) {
     unsigned last = 0;
     int analog = 0, over = 0, arrows = 0, shift = 0, speed = 3;
@@ -1199,6 +1228,7 @@ static void browse(void) {
         if (down & PAD_CIRCLE) { editing = 0; back(); dirty = 1; }
         if (down & PAD_CROSS) { click(); dirty = 1; }
         if (down & PAD_SQUARE) { download(target()); dirty = 1; }
+        if (down & PAD_SELECT) { toggle_480p(); dirty = 1; }
         while (PS2KbdReadRaw(&k) > 0) {
             int on = k.state == PS2KBD_RAWKEY_DOWN, bit = 0;
             if (k.key == 0xE1) shift = on ? shift | 1 : shift & ~1;
@@ -1208,6 +1238,7 @@ static void browse(void) {
             if (!on || bit) continue;
             dirty = 1;
             if (k.key == 0x3B) { download(target()); dirty = 0; } /* F2 */
+            else if (k.key == 0x45) toggle_480p();                  /* F12 */
             else if (k.key == 0x3A) click();                                      /* F1 */
             else if (k.key == 0x3D) { formq[0] = 0; editing = 1; addr[0] = 0; } /* F4 */
             else if (k.key == 0x3E) { editing = 0; back(); }                 /* F5 */
@@ -1280,7 +1311,7 @@ int main(void) {
     wolfSSL_CTX_set_verify(ctx, WOLFSSL_VERIFY_NONE, 0);
     wolfSSL_CTX_SetIORecv(ctx, net_recv);
     wolfSSL_CTX_SetIOSend(ctx, net_send);
-    static char home[] = "<h1>PS2 Browser (JS)</h1><p>Type words to search, or an address, then press Enter.</p>"
+    static char home[] = "<h1>PS2 Browser - version 10</h1><p>Type words to search, or an address, then press Enter.</p>"
         "<ul><li>Arrows: move pointer<li>F1: click<li>F2: download<li>F4: new address<li>F5: back<li>F9: stop loading<li>F10: reload<li>Page Up/Down: scroll</ul>"
         "<script>document.write('<p>JavaScript engine: Duktape active!</p>');</script>";
     render(home);

@@ -2259,7 +2259,7 @@ static int pick_file(char *out, int max) {
                 draw_it = 0;
             }
             int step = 0, ok = 0, quit = 0;
-            struct PS2KbdRawKey k;
+            kbd_rawkey k;
             while (PS2KbdReadRaw(&k) > 0) {
                 if (k.state != PS2KBD_RAWKEY_DOWN) continue;
                 if (k.key == 0x52) step--;

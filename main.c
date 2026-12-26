@@ -16,6 +16,7 @@
 #include <netdb.h>
 #include <dma.h>
 #include <graph.h>
+#include <gs_psm.h>   /* GS_PSM_32 */
 #include <libpad.h>
 #include <stdarg.h>
 #include "font8x8_basic.h"

@@ -104,6 +104,7 @@ static Item items[ITEMS];
 static char text[TEXT];
 static int nitems, ntext, scroll, px = 320, py = 224, editing;
 static char addr[URL], msg[80];
+static char formq[URL];      /* set while typing in a page's search box */
 static u32 fb[W * H];
 static u32 **thumbs = NULL;
 static int thumbs_cap = 0;
@@ -374,7 +375,6 @@ static int gap, blank, color = BLACK;
 
 /* put text on the line; gap means there was white space before it */
 static char formact[URL];   /* where the current <form> sends */
-static char formq[URL];      /* set while typing in a page's search box */
 
 static void word(const char *w) {
     int n = strlen(w), sc = color == HEADC ? 2 : 1, sp;

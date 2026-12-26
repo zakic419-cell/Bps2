@@ -16,6 +16,7 @@ jobs:
       - run: wget https://raw.githubusercontent.com/mackron/dr_libs/master/dr_wav.h
       - run: wget https://raw.githubusercontent.com/mackron/dr_libs/master/dr_flac.h
       - run: wget https://raw.githubusercontent.com/nothings/stb/master/stb_vorbis.c
+      - run: git clone --depth 1 --branch v1.4.0 https://github.com/webmproject/libwebp.git
       - run: make
       - uses: actions/upload-artifact@v4
         with:

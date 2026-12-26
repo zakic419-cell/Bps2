@@ -29,6 +29,7 @@
 #define STBI_NO_LINEAR
 #define STBI_NO_THREAD_LOCALS
 #include "stb_image.h"
+#include "webp/decode.h"
 #include <wolfssl/options.h>
 #include <wolfssl/ssl.h>
 
@@ -55,7 +56,7 @@ IRX(dev9_irx) IRX(netman_irx) IRX(smap_irx) IRX(usbd_irx) IRX(kbd_irx) IRX(audsr
 #define LOAD(n) SifExecModuleBuffer(n, size_##n, 0, NULL, NULL)
 
 #define PAGE_MAX (4*1024*1024)
-#define LINKS 500
+#define LINKS 1500
 #define URL 512
 static char page[PAGE_MAX + 1], links[LINKS][URL], cur[URL], hist[16][URL];
 static int nlinks, nhist;
@@ -88,7 +89,7 @@ static char *findi(char *s, const char *find) {
 #define ITEMS 16000
 #define TEXT  (256*1024)
 #define IW 160
-#define IH 120
+#define IH 16    /* small placeholder until the picture arrives */
 #define IMG_RAM (6 * 1024 * 1024)
 
 #define WHITE 0xFFFFFF
@@ -131,7 +132,7 @@ static void clear_media(void) {
 }
 
 static int add_image_slot(const char *url) {
-    if (nimgs >= 64) return 0;
+    if (nimgs >= 200) return 0;
     if (nimgs >= imgs_cap) {
         int new_cap = imgs_cap ? imgs_cap * 2 : 16;
         char (*new_imgs)[URL] = realloc(imgs, new_cap * sizeof(*imgs));
@@ -211,7 +212,14 @@ static void paint(void) {
                 rect(22 + it->x, y - 3, bw + 4, 18, 0x606060);
                 rect(24 + it->x, y - 1, bw, 14, button ? 0x404040 : WHITE);
             }
-            draw(24 + it->x, y, s, button ? WHITE : 0x606060, 1, TOP, BOT);
+            char typing[40];
+            if (!button && editing && !strcmp(formq, links[it->link - 1] + 5)) {
+                int len = strlen(addr);   /* show the end of long text */
+                snprintf(typing, sizeof(typing), " %s_", addr + (len > 32 ? len - 32 : 0));
+                s = typing;
+                rect(24 + it->x, y - 1, bw, 14, WHITE);
+            }
+            draw(24 + it->x, y, s, button ? WHITE : s == typing ? BLACK : 0x606060, 1, TOP, BOT);
             continue;
         }
         draw(24 + it->x, y, s, it->color, it->scale, TOP, BOT);
@@ -318,7 +326,7 @@ static int net_send(WOLFSSL *ssl, char *buf, int sz, void *c) {
     return n > 0 ? n : WOLFSSL_CBIO_ERR_GENERAL;
 }
 
-static void resolve(const char *h, char *out) {
+static void join(const char *h, char *out) {
     char host[URL], *p;
     if (!strncmp(h, "http://", 7) || !strncmp(h, "https://", 8)) { snprintf(out, URL, "%s", h); return; }
     if (!strncmp(h, "//", 2)) { snprintf(out, URL, "%.*s%s", (int)strcspn(cur, "/"), cur, h); return; }
@@ -331,6 +339,33 @@ static void resolve(const char *h, char *out) {
     p = strrchr(host + skip, '/');
     if (p) *p = 0;
     snprintf(out, URL, "%.200s/%.300s", host, h);
+}
+
+/* remove /./ and /../ from the path, and encode spaces */
+static void tidy(char *u) {
+    char *p = strstr(u, "://");
+    if (p && (p = strchr(p + 3, '/'))) {
+        char *r = p, *w = p;
+        while (*r && *r != '?') {
+            if (!strncmp(r, "/./", 3)) { r += 2; continue; }
+            if (!strncmp(r, "/../", 4)) { r += 3; while (w > p && *--w != '/'); continue; }
+            *w++ = *r++;
+        }
+        memmove(w, r, strlen(r) + 1);
+    }
+    char t[URL];
+    int n = 0;
+    for (const char *q = u; *q && n < URL - 4; q++) {
+        if (*q == ' ') { memcpy(t + n, "%20", 3); n += 3; }
+        else if ((unsigned char)*q > ' ') t[n++] = *q;
+    }
+    t[n] = 0;
+    strcpy(u, t);
+}
+
+static void resolve(const char *h, char *out) {
+    join(h, out);
+    tidy(out);
 }
 
 /* ---- HTML ---- */
@@ -588,7 +623,7 @@ static void render(char *s) {
     u32 fontc = 0;
     center = linestart = 0;
     char w[72], tag[1024], name[12], val[URL], abs_url[URL];
-    int n = 0, pre = 0, link = 0, bold = 0, head = 0, depth = 0, cell = 0;
+    int formfirst = 0, n = 0, pre = 0, link = 0, bold = 0, head = 0, depth = 0, cell = 0;
     int list[8] = {0};   /* 0 = bullets, else next number */
     clear_media();
     formact[0] = formq[0] = 0;
@@ -664,32 +699,44 @@ static void render(char *s) {
                 fontc = html_color(v);
             } else if (!strcmp(name, "form")) {
                 formact[0] = 0;
-                if (!close && !(attr(tag, "method", val, 8) && !strcasecmp(val, "post"))) {
+                formfirst = nlinks;
+                if (!close) {
+                    int post = attr(tag, "method", val, 8) && !strcasecmp(val, "post");
                     if (attr(tag, "action", val, URL) && val[0]) resolve(val, formact);
                     else snprintf(formact, URL, "%s", cur);
+                    /* for POST, what follows the tab is sent as the request body */
+                    if (post && strlen(formact) < URL - 2) strcat(formact, "\t");
                 }
             } else if (!close && !strcmp(name, "input")) {
                 char type[16] = "", field[64] = "";
                 attr(tag, "type", type, sizeof(type));
                 attr(tag, "name", field, sizeof(field));
-                if (formact[0] && field[0] && !strcasecmp(type, "hidden")) {
+                if (formact[0] && field[0] && (!strcasecmp(type, "hidden") || !strcasecmp(type, "submit"))) {
                     char hv[128] = "";
                     attr(tag, "value", hv, sizeof(hv));
                     int len = strlen(formact);
-                    len += snprintf(formact + len, URL - len, "%c%s=", strchr(formact, '?') ? '&' : '?', field);
+                    len += snprintf(formact + len, URL - len, "%c%s=", strpbrk(formact, "?\t") ? '&' : '?', field);
                     for (const char *q = hv; *q && len < URL - 4; q++) {
                         if (isalnum((unsigned char)*q)) formact[len++] = *q, formact[len] = 0;
                         else len += snprintf(formact + len, URL - len, "%%%02X", (unsigned char)*q);
+                    }
+                    for (int k = formfirst; k < nlinks; k++) {
+                        char *tail = strrchr(links[k], '&'), keep[80];
+                        if (!tail) tail = strrchr(links[k], '?');
+                        if (strncmp(links[k], "form:", 5) || !tail) continue;
+                        snprintf(keep, sizeof(keep), "%s", tail + 1);
+                        snprintf(links[k], URL, "form:%.400s%c%s", formact, strpbrk(formact, "?\t") ? '&' : '?', keep);
                     }
                 }
                 if (formact[0] && field[0] && nlinks < LINKS &&
                     (!type[0] || !strcasecmp(type, "text") || !strcasecmp(type, "search"))) {
                     snprintf(links[nlinks++], URL, "form:%.400s%c%s=", formact,
-                             strchr(formact, '?') ? '&' : '?', field);
+                             strpbrk(formact, "?\t") ? '&' : '?', field);
                     endline(0);
                     color = LINKC;
                     char hint[40] = "Search...", label[80];
                     attr(tag, "placeholder", hint, sizeof(hint));
+                    attr(tag, "value", hint, sizeof(hint));   /* keep the searched word in the box */
                     snprintf(label, sizeof(label), " %-34.34s", hint);
                     word(label);
                     gap = 1;
@@ -780,11 +827,40 @@ static void render(char *s) {
 #undef FLUSH
 }
 
+/* joins a "chunked" reply in place; *done is set if the last chunk arrived */
+static int dechunk(char *b, int n, int *done) {
+    int r = 0, w = 0;
+    *done = 0;
+    while (r < n) {
+        char *e;
+        long size = strtol(b + r, &e, 16);
+        if (e == b + r || size < 0) break;
+        char *nl = memchr(e, '\n', b + n - e);
+        if (!nl) break;
+        r = nl + 1 - b;
+        if (!size) { *done = 1; break; }
+        if (size > n - r) size = n - r;
+        memmove(b + w, b + r, size);
+        w += size;
+        r += size + 2;
+    }
+    b[w] = 0;
+    return w;
+}
+
+static int partial;   /* the last reply was cut off, even after retrying */
+
 /* returns body, or NULL after printing why */
 static char *fetch(void) {
-    for (int hop = 0; hop < 5; hop++) {
+    int retries = 0;
+    partial = 0;
+    static char data[URL];   /* POST body, empty for an ordinary request */
+    data[0] = 0;
+    char *tab = strchr(cur, '\t');
+    if (tab) { snprintf(data, URL, "%s", tab + 1); *tab = 0; }
+    for (int hop = 0; hop < 10; hop++) {
         if (check_stop()) return NULL;
-        char host[256], req[1024];
+        char host[256], req[2048], extra[128] = "";
         const char *p, *path;
         int tls = !strncmp(cur, "https://", 8);
         int port = tls ? 443 : 80, len = 0, n, s;
@@ -810,12 +886,14 @@ static char *fetch(void) {
             if (s >= 0) disconnect(s);
             return NULL;
         }
-        n = snprintf(req, sizeof(req), "GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: %s\r\n"
-                     "Accept-Encoding: identity\r\nConnection: close\r\n\r\n", path, host,
+        if (data[0]) snprintf(extra, sizeof(extra), "Content-Type: application/x-www-form-urlencoded\r\n"
+                              "Content-Length: %d\r\n", (int)strlen(data));
+        n = snprintf(req, sizeof(req), "%s %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: %s\r\n"
+                     "Accept: text/html,image/webp,*/*\r\nAccept-Encoding: identity\r\nConnection: close\r\n%s\r\n%s", data[0] ? "POST" : "GET", path, host,
                      /* S60Tube is made for Nokia phones and may refuse other browsers */
                      strstr(host, "s60tube") ? "Mozilla/5.0 (SymbianOS/9.2; U; Series60/3.1 NokiaE51-1/200.34.36; "
                      "Profile/MIDP-2.0 Configuration/CLDC-1.1) AppleWebKit/413 (KHTML, like Gecko) Safari/413"
-                     : "PS2Browser/1");
+                     : "PS2Browser/1", extra, data);
         if (tls) {
             ssl = wolfSSL_new(ctx);
             if (!ssl) { status("HTTPS setup failed"); disconnect(s); return NULL; }
@@ -846,12 +924,24 @@ static char *fetch(void) {
         body += 4;
         char *loc = findi(page, "\r\nLocation:");
         blen = len - (int)(body - page);
-        if (!loc || !strchr("3", page[9])) return body;
+        if (!loc || !strchr("3", page[9])) {
+            int cut = 0;
+            char *cl = findi(page, "\r\nContent-Length:");
+            if (findi(page, "\r\nTransfer-Encoding: chunked")) {
+                int done;
+                blen = dechunk(body, blen, &done);
+                cut = !done;
+            } else if (cl) cut = blen < atoi(cl + 17);
+            if (cut && len < PAGE_MAX && retries < 2) { retries++; hop--; continue; }
+            partial = cut || len >= PAGE_MAX;
+            return body;
+        }
         char to[URL], next[URL];
         for (loc += 11; *loc == ' '; loc++);
         snprintf(to, URL, "%.*s", (int)strcspn(loc, "\r\n"), loc);
         resolve(to, next);
         strcpy(cur, next);
+        data[0] = 0;   /* follow redirects with an ordinary request */
     }
     status("Too many redirects");
     return NULL;
@@ -912,21 +1002,29 @@ static void load(void) {
         unsigned char *b = (unsigned char *)fetch(), *p;
         strcpy(cur, old);
         if (stop_loading) { status("Stopped"); return; }
-        if (!b || !thumbs || !thumbs[i] || !stbi_info_from_memory(b, blen, &w, &h, &c)) continue;
+        if (!b || !thumbs || !thumbs[i]) continue;
+        int webp = blen > 12 && !memcmp(b, "RIFF", 4) && !memcmp(b + 8, "WEBP", 4);
+        if (webp ? !WebPGetInfo(b, blen, &w, &h) : !stbi_info_from_memory(b, blen, &w, &h, &c)) continue;
         if ((long long)w * h > 1200000) { skipped++; continue; }
-        if (!(p = stbi_load_from_memory(b, blen, &w, &h, &c, 4))) { skipped++; continue; }
+        p = webp ? WebPDecodeRGBA(b, blen, &w, &h) : stbi_load_from_memory(b, blen, &w, &h, &c, 4);
+        if (!p) { skipped++; continue; }
         /* real size; only shrink if wider than the screen */
         int tw = w, th = h;
         if (tw > WIDTH) { tw = WIDTH; th = h * WIDTH / w; }
         if (th < 1) th = 1;
         u32 *pic = NULL;
         if (used + tw * th * 4 <= IMG_RAM) pic = malloc((tw * th + 2) * sizeof(u32));
-        if (!pic) { skipped++; stbi_image_free(p); continue; }
+        if (!pic) { skipped++; if (webp) WebPFree(p); else stbi_image_free(p); continue; }
         used += tw * th * 4;
         pic[0] = tw; pic[1] = th;
         for (int j = 0; j < th; j++)
             for (int k = 0; k < tw; k++)
-                memcpy(&pic[2 + j * tw + k], p + ((j * h / th) * w + k * w / tw) * 4, 4);
+            {   /* transparent parts show the white page */
+                const unsigned char *s = p + ((j * h / th) * w + k * w / tw) * 4;
+                unsigned a = s[3], bg = 255 * (255 - a);
+                pic[2 + j * tw + k] = (s[0] * a + bg) / 255 | (s[1] * a + bg) / 255 << 8 |
+                                      (s[2] * a + bg) / 255 << 16;
+            }
         int delta = th - (int)thumbs[i][1];
         free(thumbs[i]);
         thumbs[i] = pic;
@@ -938,7 +1036,7 @@ static void load(void) {
                 docy += delta;
                 break;
             }
-        stbi_image_free(p);
+        if (webp) WebPFree(p); else stbi_image_free(p);
         present();
     }
     if (skipped) status("Done. %d pictures skipped (not enough RAM)", skipped);
@@ -1123,11 +1221,14 @@ static void scroll_by(int move) {
 static void click(void) {
     int link = hover();
     if (link && !strncmp(links[link - 1], "form:", 5)) {
+        /* pressing Search after typing sends it */
+        if (editing && addr[0] && !strcmp(formq, links[link - 1] + 5)) { go(); return; }
         snprintf(formq, URL, "%s", links[link - 1] + 5);
         editing = 1; addr[0] = 0;
         return;
     }
-    if (py < TOP) formq[0] = 0;
+    int gobtn = py >= 14 && py < 40 && px >= 566 && px < 616;
+    if (py < TOP && !(gobtn && editing)) formq[0] = 0;
     if (py >= 16 && py < 38 && px >= 24 && px < 72) { editing = 0; back(); }
     else if (py >= 16 && py < 38 && px >= 80 && px < 562) { editing = 1; addr[0] = 0; }
     else if (py >= 14 && py < 40 && px >= 566 && px < 616) { if (editing) go(); else { editing = 1; addr[0] = 0; } }
@@ -1163,7 +1264,7 @@ static void download(const char *url) {
     strcpy(cur, old);
     if (!body) return;
     if (strncmp(page + 9, "200", 3)) { status("Server refused the download"); return; }
-    if ((int)(body - page) + blen >= PAGE_MAX) { status("Too big (limit 4 MB)"); return; }
+    if (partial) { status("Download incomplete (limit 4 MB)"); return; }
     snprintf(path, sizeof(path), "mass:/%s", n ? name : "page.htm");
     FILE *f = fopen(path, "wb");
     if (!f) { status("No USB flash drive found"); return; }

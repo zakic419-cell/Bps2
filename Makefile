@@ -1,10 +1,11 @@
 EE_BIN = browser.elf
 IRX = dev9 netman smap usbd kbd iomanx filexio bdm fatfs usbmass audsrv
-EE_OBJS = main.o duktape.o $(IRX:%=%_irx.o)
-EE_LIBS = -lfileXio -ldebug -lkbd -lpad -laudsrv -lpatches -lwolfssl -lgraph -ldma -lnetman -lps2ip libwebpdec.a -lm
-EE_INCS += -Ilibwebp -Ilibwebp/src
+EE_OBJS = main.o convert.o duktape.o $(IRX:%=%_irx.o)
+EE_LIBS = -lavformat -lavcodec -lswscale -lswresample -lavutil -lfileXio -ldebug -lkbd -lpad -laudsrv -lpatches -lwolfssl -lgraph -ldma -lnetman -lps2ip libwebpdec.a -lm
+EE_INCS += -Iffmpeg/out/include -Ilibwebp -Ilibwebp/src
 WEBP_OBJS = $(patsubst %.c,%.o,$(wildcard libwebp/src/dec/*.c libwebp/src/dsp/*.c libwebp/src/utils/*.c))
 EE_INCS += -I$(PS2SDK)/ports/include
+EE_LDFLAGS += -Lffmpeg/out/lib
 EE_LDFLAGS += -L$(PS2SDK)/ports/lib
 
 all: $(EE_BIN)

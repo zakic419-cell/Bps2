@@ -21,6 +21,7 @@
 #include <stdarg.h>
 #include <time.h>
 #include <dirent.h>
+#define NEWLIB_PORT_AWARE   /* the PS2SDK requires this to use fileXio directly */
 #include <fileXio_rpc.h>
 #include <sys/stat.h>
 #include "font8x8_basic.h"

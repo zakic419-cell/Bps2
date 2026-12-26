@@ -176,3 +176,29 @@ end:
     if (err) remove(dst);
     return err;
 }
+
+/* 32-bit atomics that the PS2 toolchain lacks. Nothing here runs FFmpeg in
+   more than one thread (built with --disable-pthreads), so plain code is enough. */
+#define ATOM(name) __asm__("__atomic_" name "_4")
+typedef unsigned int u4;
+u4 at_load(const volatile void *p, int m) ATOM("load");
+void at_store(volatile void *p, u4 v, int m) ATOM("store");
+u4 at_xchg(volatile void *p, u4 v, int m) ATOM("exchange");
+_Bool at_cas(volatile void *p, void *e, u4 v, int s, int f) ATOM("compare_exchange");
+u4 at_add(volatile void *p, u4 v, int m) ATOM("fetch_add");
+u4 at_sub(volatile void *p, u4 v, int m) ATOM("fetch_sub");
+u4 at_or(volatile void *p, u4 v, int m) ATOM("fetch_or");
+u4 at_and(volatile void *p, u4 v, int m) ATOM("fetch_and");
+
+u4 at_load(const volatile void *p, int m) { return *(const volatile u4 *)p; }
+void at_store(volatile void *p, u4 v, int m) { *(volatile u4 *)p = v; }
+u4 at_xchg(volatile void *p, u4 v, int m) { u4 o = *(volatile u4 *)p; *(volatile u4 *)p = v; return o; }
+_Bool at_cas(volatile void *p, void *e, u4 v, int s, int f) {
+    if (*(volatile u4 *)p == *(u4 *)e) { *(volatile u4 *)p = v; return 1; }
+    *(u4 *)e = *(volatile u4 *)p;
+    return 0;
+}
+u4 at_add(volatile void *p, u4 v, int m) { u4 o = *(volatile u4 *)p; *(volatile u4 *)p = o + v; return o; }
+u4 at_sub(volatile void *p, u4 v, int m) { u4 o = *(volatile u4 *)p; *(volatile u4 *)p = o - v; return o; }
+u4 at_or(volatile void *p, u4 v, int m) { u4 o = *(volatile u4 *)p; *(volatile u4 *)p = o | v; return o; }
+u4 at_and(volatile void *p, u4 v, int m) { u4 o = *(volatile u4 *)p; *(volatile u4 *)p = o & v; return o; }

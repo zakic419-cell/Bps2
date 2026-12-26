@@ -56,6 +56,8 @@
 #undef C
 #undef R
 #undef LOAD
+#define PL_MPEG_IMPLEMENTATION
+#include "pl_mpeg.h"
 #define IRX(n) extern unsigned char n[]; extern unsigned int size_##n;
 IRX(dev9_irx) IRX(netman_irx) IRX(smap_irx) IRX(usbd_irx) IRX(kbd_irx) IRX(audsrv_irx) IRX(iomanx_irx) IRX(filexio_irx) IRX(bdm_irx) IRX(fatfs_irx) IRX(usbmass_irx)
 #define LOAD(n) SifExecModuleBuffer(n, size_##n, 0, NULL, NULL)
@@ -280,16 +282,7 @@ static void paint(void) {
     draw(24, BOT + 1, msg, BLACK, 1, 0, H);
 }
 
-static void present(void) {
-    u32 under[12 * 12];
-    paint();
-    if (px > W - 12) px = W - 12;
-    if (py > H - 12) py = H - 12;
-    for (int j = 0; j < 12; j++)
-        for (int i = 0; i < 12; i++) {
-            under[j * 12 + i] = fb[(py + j) * W + px + i];
-            if (i <= j && i + j < 16) fb[(py + j) * W + px + i] = (i == 0 || i == j || i + j == 15) ? 0xFFFFFF : 0x000000;
-        }
+static void flip(void) {
     for (int y = 0; y < H; y += 64) {
         int qwc = W * 64 / 4;
         pkt[0] = 4 | (1ULL << 60); pkt[1] = 0xE;
@@ -303,6 +296,19 @@ static void present(void) {
         dma_channel_send_normal(DMA_CHANNEL_GIF, pkt, 6 + qwc, 0, 0);
         dma_channel_wait(DMA_CHANNEL_GIF, 0);
     }
+}
+
+static void present(void) {
+    u32 under[12 * 12];
+    paint();
+    if (px > W - 12) px = W - 12;
+    if (py > H - 12) py = H - 12;
+    for (int j = 0; j < 12; j++)
+        for (int i = 0; i < 12; i++) {
+            under[j * 12 + i] = fb[(py + j) * W + px + i];
+            if (i <= j && i + j < 16) fb[(py + j) * W + px + i] = (i == 0 || i == j || i + j == 15) ? 0xFFFFFF : 0x000000;
+        }
+    flip();
     for (int j = 0; j < 12; j++) memcpy(&fb[(py + j) * W + px], &under[j * 12], 48);
 }
 
@@ -1701,7 +1707,7 @@ static void file_name(const char *url, const char *disp, const char *type, char 
     static const char *types[][2] = {{"text/html", "htm"}, {"text/plain", "txt"}, {"image/jpeg", "jpg"},
         {"image/png", "png"}, {"image/gif", "gif"}, {"image/webp", "webp"}, {"audio/mpeg", "mp3"},
         {"audio/mp3", "mp3"}, {"audio/wav", "wav"}, {"audio/x-wav", "wav"}, {"audio/ogg", "ogg"},
-        {"audio/flac", "flac"}, {"application/zip", "zip"}};
+        {"audio/flac", "flac"}, {"application/zip", "zip"}, {"video/mpeg", "mpg"}};
     const char *p, *end;
     char *f = strstr(disp, "filename=");
     if (f) {
@@ -2012,7 +2018,98 @@ static void play(const char *url) {
     status(afmt.freq ? "Stopped playing" : "Cannot play this file");
 }
 
+static int clamp(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
+
+/* one decoded frame, stretched to fill the screen, straight into fb */
+static void show_frame(const plm_frame_t *f) {
+    static int xmap[W];
+    int w = f->width, h = f->height;
+    int dw = W, dh = H * 4 * h / (3 * w);   /* the TV shows 640x448 as 4:3 */
+    if (dh > H) { dh = H; dw = W * 3 * w / (4 * h); if (dw > W) dw = W; }
+    int left = (W - dw) / 2, top = (H - dh) / 2;
+    for (int x = 0; x < dw; x++) xmap[x] = x * w / dw;
+    for (int j = 0; j < dh; j++) {
+        int sy = j * h / dh;
+        const uint8_t *yp = f->y.data + sy * f->y.width;
+        const uint8_t *cb = f->cb.data + (sy / 2) * f->cb.width;
+        const uint8_t *cr = f->cr.data + (sy / 2) * f->cr.width;
+        u32 *out = &fb[(top + j) * W + left];
+        for (int x = 0; x < dw; x++) {
+            int sx = xmap[x], l = (yp[sx] - 16) * 298, u = cb[sx / 2] - 128, v = cr[sx / 2] - 128;
+            int r = clamp((l + 409 * v) >> 8), g = clamp((l - 100 * u - 208 * v) >> 8), b = clamp((l + 516 * u) >> 8);
+            out[x] = b << 16 | g << 8 | r;
+        }
+    }
+}
+
+/* F9 or Circle stops the video */
+static int video_stop(void) {
+    struct padButtonStatus b;
+    int st = padGetState(0, 0);
+    if ((st == PAD_STATE_STABLE || st == PAD_STATE_FINDCTP1) && padRead(0, 0, &b) && ((0xffff ^ b.btns) & PAD_CIRCLE))
+        return 1;
+    return check_stop();
+}
+
+/* MPEG-1 video with MP2 sound, read from the drive a piece at a time */
+static void play_video(const char *path) {
+    static short pcm[PLM_AUDIO_SAMPLES_PER_FRAME * 2];
+    stop_loading = 0;
+    status("Opening video... (F9 stop)");
+    plm_t *plm = plm_create_with_filename(path);
+    if (!plm || plm_get_width(plm) <= 0) {
+        if (plm) plm_destroy(plm);
+        status("Not an MPEG-1 video");
+        return;
+    }
+    int sound = plm_get_num_audio_streams(plm) > 0;
+    if (sound) {
+        afmt.freq = plm_get_samplerate(plm);
+        afmt.bits = 16;
+        afmt.channels = 2;
+        sound = afmt.freq > 0 && !audsrv_set_format(&afmt);
+        audsrv_set_volume(MAX_VOLUME);
+    }
+    plm_set_audio_enabled(plm, sound);
+    rect(0, 0, W, H, BLACK);
+    clock_t start = clock();
+    double heard = 0, first = -1;
+    int skipped = 0;
+    plm_frame_t *f;
+    while (!video_stop() && (f = plm_decode_video(plm))) {
+        if (first < 0) first = f->time;
+        double due = f->time - first;
+        /* keep a little sound queued, never far ahead of the picture */
+        while (sound && heard < due + 0.3 && audsrv_available() >= (int)sizeof(pcm)) {
+            plm_samples_t *a = plm_decode_audio(plm);
+            if (!a) break;
+            for (int i = 0; i < (int)a->count * 2; i++) {
+                float v = a->interleaved[i] * 32767.0f;
+                pcm[i] = v > 32767.0f ? 32767 : v < -32768.0f ? -32768 : (short)v;
+            }
+            audsrv_play_audio((const char *)pcm, a->count * 4);
+            heard += (double)a->count / afmt.freq;
+        }
+        double now = (double)(clock() - start) / CLOCKS_PER_SEC;
+        if (now > due + 0.1 && skipped < 4) { skipped++; continue; }   /* running late */
+        while (now < due) {
+            usleep(2000);
+            now = (double)(clock() - start) / CLOCKS_PER_SEC;
+        }
+        skipped = 0;
+        show_frame(f);
+        flip();
+    }
+    if (sound) audsrv_stop_audio();
+    plm_destroy(plm);
+    stop_loading = 0;
+    status("Video finished");
+}
+
 static void visit(const char *to) {
+    if (has_ext(to, " mpg mpeg ")) {
+        if (!strncmp(to, "mass:", 5)) { play_video(to); return; }
+    }
     if (is_audio(to) && !strncmp(to, "mass:", 5)) { play(to); return; }
     static char next[URL];
     snprintf(next, URL, "%s", to);
@@ -2173,7 +2270,7 @@ static void click(void) {
         if (i < 0 || i >= ndls || !dls[i].ok) return;
         snprintf(to, URL, "%s", dls[i].path);
         editing = 0;
-        if (is_audio(to) || has_ext(to, " png jpg jpeg gif bmp webp htm html txt ")) visit(to);
+        if (is_audio(to) || has_ext(to, " png jpg jpeg gif bmp webp htm html txt mpg mpeg ")) visit(to);
         else status("This type of file cannot be opened");
         return;
     }
@@ -2384,7 +2481,7 @@ int main(void) {
     wolfSSL_CTX_set_verify(ctx, WOLFSSL_VERIFY_NONE, 0);
     wolfSSL_CTX_SetIORecv(ctx, net_recv);
     wolfSSL_CTX_SetIOSend(ctx, net_send);
-    static char home[] = "<h1>PS2 Browser - version 20 (HTML 4.01 + CSS)</h1><p>Type words to search, or an address, then press Enter.</p>"
+    static char home[] = "<h1>PS2 Browser - version 21 (HTML 4.01 + CSS)</h1><p>Type words to search, or an address, then press Enter.</p>"
         "<ul><li>Arrows: move pointer<li>F1: click<li>F2: download<li>F3 or START: settings<li>F4: new address<li>F5: back<li>F6: downloads<li>F9: stop loading<li>F10: reload<li>F11: USB files<li>Hold Page Up/Down: scroll</ul>"
         "<script>document.write('<p>JavaScript engine: Duktape active!</p>');</script>";
     render(home);

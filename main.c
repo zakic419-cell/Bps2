@@ -60,7 +60,7 @@
 IRX(dev9_irx) IRX(netman_irx) IRX(smap_irx) IRX(usbd_irx) IRX(kbd_irx) IRX(audsrv_irx) IRX(iomanx_irx) IRX(filexio_irx) IRX(bdm_irx) IRX(fatfs_irx) IRX(usbmass_irx)
 #define LOAD(n) SifExecModuleBuffer(n, size_##n, 0, NULL, NULL)
 
-#define PAGE_MAX (4*1024*1024)
+#define PAGE_MAX (8*1024*1024)
 #define LINKS 1500
 #define URL 512
 static char page[PAGE_MAX + 1], links[LINKS][URL], cur[URL], hist[16][URL];
@@ -112,7 +112,15 @@ static Item items[ITEMS];
 static char text[TEXT];
 static int nitems, ntext, scroll, px = 320, py = 224, editing;
 static char addr[URL], msg[80];
-static char formq[URL];      /* set while typing in a page's search box */
+/* forms: every box keeps what was typed until a button sends it */
+enum { F_TEXT, F_PASS, F_AREA, F_HIDDEN, F_CHECK, F_RADIO, F_SUBMIT };
+#define FIELDS 100
+#define FORMS 16
+static struct { short form, type, on; char name[64], value[512]; } fields[FIELDS];
+static struct { char action[URL]; int post; } forms[FORMS];
+static int nfields, nforms, curform = -1;
+static int editf = -1;           /* the box being typed in, or -1 */
+static char postbody[4096];      /* sent with the next request */
 static u32 fb[W * H];
 static u32 **thumbs = NULL;
 static int thumbs_cap = 0;
@@ -226,20 +234,23 @@ static void paint(void) {
             continue;
         }
         const char *s = text + it->text;
-        if (it->link && !strncmp(links[it->link - 1], "form:", 5)) {
-            int bw = 8 * strlen(s), button = !strcmp(s, " Search ");
-            if (y - 3 >= TOP && y + 15 < BOT) {
-                rect(22 + it->x, y - 3, bw + 4, 18, 0x606060);
-                rect(24 + it->x, y - 1, bw, 14, button ? 0x404040 : WHITE);
+        if (it->link && !strncmp(links[it->link - 1], "fld:", 4)) {
+            int f = atoi(links[it->link - 1] + 4), bw = 8 * strlen(s), type = fields[f].type;
+            if (y - 2 < TOP || y + 14 >= BOT) continue;
+            if (type == F_CHECK || type == F_RADIO) {
+                const char *mark = type == F_CHECK ? (fields[f].on ? "[x]" : "[_]") : (fields[f].on ? "(o)" : "( )");
+                draw(24 + it->x, y, mark, BLACK, 1, TOP, BOT);
+                continue;
             }
-            char typing[40];
-            if (!button && editing && !strcmp(formq, links[it->link - 1] + 5)) {
-                int len = strlen(addr);   /* show the end of long text */
-                snprintf(typing, sizeof(typing), " %s_", addr + (len > 32 ? len - 32 : 0));
-                s = typing;
-                rect(24 + it->x, y - 1, bw, 14, WHITE);
-            }
-            draw(24 + it->x, y, s, button ? WHITE : s == typing ? BLACK : 0x606060, 1, TOP, BOT);
+            rect(22 + it->x, y - 2, bw + 4, 16, f == editf && editing ? LINKC : 0x606060);
+            rect(24 + it->x, y, bw, 12, type == F_SUBMIT ? 0x404040 : WHITE);
+            if (type == F_SUBMIT) { draw(24 + it->x, y, s, WHITE, 1, TOP, BOT); continue; }
+            const char *v = f == editf && editing ? addr : fields[f].value;
+            int len = strlen(v), room = bw / 8 - 1;
+            char box[80];
+            snprintf(box, sizeof(box), "%.*s%s", room, v + (len > room ? len - room : 0), f == editf && editing ? "_" : "");
+            if (type == F_PASS) for (char *q = box; *q && *q != '_'; q++) *q = '*';
+            draw(24 + it->x, y, box, BLACK, 1, TOP, BOT);
             continue;
         }
         u32 ink = it->color;   /* never draw text the same shade as the page */
@@ -254,15 +265,16 @@ static void paint(void) {
     rect(0, 0, W, TOP - 4, GREY);
     rect(24, 16, 48, 22, WHITE);
     draw(32, 19, "<--", nhist ? BLACK : 0x909090, 1, 0, H);
-    /* search box with a border, plus a button */
-    rect(78, 14, 484, 26, editing ? LINKC : 0x808080);
+    /* address bar, plus the GO button */
+    rect(78, 14, 484, 26, editing && editf < 0 ? LINKC : 0x808080);
     rect(80, 16, 480, 22, WHITE);
     rect(566, 14, 50, 26, LINKC);
-    draw(575, 19, "GO", WHITE, 2 / 2, 0, H);
-    const char *a = editing ? addr : cur[0] ? cur : "Search or type URL";
+    draw(575, 19, "GO", WHITE, 1, 0, H);
+    int bar = editing && editf < 0;
+    const char *a = bar ? addr : cur[0] ? cur : "Search or type URL";
     int len = strlen(a);
-    char shown[60];
-    snprintf(shown, sizeof(shown), "%.57s%s", editing && len > 57 ? a + len - 57 : a, editing ? "_" : "");
+    char shown[70];
+    snprintf(shown, sizeof(shown), "%.57s%s", bar && len > 57 ? a + len - 57 : a, bar ? "_" : "");
     draw(88, 19, shown, BLACK, 1, 0, H);
     rect(0, BOT, W, H - BOT, GREY);
     draw(24, BOT + 1, msg, BLACK, 1, 0, H);
@@ -414,7 +426,6 @@ static int gap, blank, color = BLACK;
 static int ccolor = -1, acolor = -1, csize;   /* set by CSS */
 
 /* put text on the line; gap means there was white space before it */
-static char formact[URL];   /* where the current <form> sends */
 
 static void word(const char *w) {
     int n = strlen(w), sc = csize ? csize : color == HEADC ? 2 : 1, sp;
@@ -784,22 +795,34 @@ static u32 html_color(const char *v) {
     return b << 16 | g << 8 | r;
 }
 
-/* adds field=value to what the current form sends */
-static void add_param(const char *field, const char *hv, int formfirst) {
-    int len = strlen(formact);
-    if (len + strlen(field) + 3 >= URL) return;
-    len += snprintf(formact + len, URL - len, "%c%s=", strpbrk(formact, "?\t") ? '&' : '?', field);
-    for (const char *q = hv; *q && len < URL - 4; q++) {
-        if (isalnum((unsigned char)*q)) formact[len++] = *q, formact[len] = 0;
-        else len += snprintf(formact + len, URL - len, "%%%02X", (unsigned char)*q);
-    }
-    for (int k = formfirst; k < nlinks; k++) {
-        char *tail = strrchr(links[k], '&'), keep[80];
-        if (!tail) tail = strrchr(links[k], '?');
-        if (strncmp(links[k], "form:", 5) || !tail) continue;
-        snprintf(keep, sizeof(keep), "%s", tail + 1);
-        snprintf(links[k], URL, "form:%.400s%c%s", formact, strpbrk(formact, "?\t") ? '&' : '?', keep);
-    }
+static int new_field(int type, const char *name, const char *value) {
+    if (nfields == FIELDS) return -1;
+    int f = nfields++;
+    memset(&fields[f], 0, sizeof(fields[f]));
+    fields[f].type = type;
+    fields[f].form = curform;
+    snprintf(fields[f].name, sizeof(fields[f].name), "%s", name);
+    snprintf(fields[f].value, sizeof(fields[f].value), "%s", value);
+    return f;
+}
+
+static void word(const char *w);
+static void endline(int space);
+
+/* puts a box, button or tick on the page; width is in characters */
+static void place(int f, const char *label, int width) {
+    if (f < 0 || nlinks >= LINKS) return;
+    char t[72];
+    snprintf(t, sizeof(t), "%-*.*s", width, width, label);
+    snprintf(links[nlinks++], URL, "fld:%d", f);
+    int old = color;
+    if (col > indent) gap = 1;
+    color = LINKC;
+    if (lineh < 20) lineh = 20;
+    word(t);
+    if (lineh < 20) lineh = 20;
+    color = old;
+    gap = 1;
 }
 
 /* a link on its own line: frames and automatic redirects */
@@ -993,7 +1016,7 @@ static void render(char *s) {
     int dd = 0;
     char base[URL] = "";
     char w[72], tag[1024], name[12], val[URL], abs_url[URL];
-    int formfirst = 0, n = 0, pre = 0, link = 0, bold = 0, head = 0, depth = 0, cell = 0;
+    int n = 0, pre = 0, link = 0, bold = 0, head = 0, depth = 0, cell = 0;
     int list[8] = {0};   /* 0 = bullets, else next number */
     clear_media();
     if (!keep_css) nrules = 0;
@@ -1001,7 +1024,8 @@ static void render(char *s) {
     nstk = csize = 0;
     ccolor = acolor = -1;
     pagebg = 0xFFFFFF;
-    formact[0] = formq[0] = 0;
+    nfields = nforms = 0;
+    curform = editf = -1;
     nlinks = col = gap = 0;
     nitems = ntext = docy = 0;
     lineh = 14;
@@ -1068,7 +1092,7 @@ static void render(char *s) {
                 if (!close && nlinks < LINKS && attr(tag, "href", val, URL) && val[0] != '#'
                     && strncasecmp(val, "javascript:", 11) && strncasecmp(val, "mailto:", 7)) {
                     val[strcspn(val, "#")] = 0;
-                    if (internal && (!strncmp(val, "set:", 4) || !strncmp(val, "usb:", 4))) snprintf(links[nlinks++], URL, "%s", val);
+                    if (internal && (!strncmp(val, "set:", 4) || !strncmp(val, "usb:", 4) || !strncmp(val, "dlo:", 4))) snprintf(links[nlinks++], URL, "%s", val);
                     else if (base[0] && !strstr(val, "://")) {
                         static char keep[URL];
                         strcpy(keep, cur); strcpy(cur, base);
@@ -1131,16 +1155,26 @@ static void render(char *s) {
                 }
                 *e = saved;
                 s = e;
-                if (formact[0] && field[0]) add_param(field, fval, formfirst);
+                new_field(F_HIDDEN, field, fval);
                 char box[70];
                 snprintf(box, sizeof(box), "[%s v]", first);
                 word(box);
                 gap = 1;
             } else if (!close && !strcmp(name, "textarea")) {
+                char fname[64] = "", v[512] = "";
+                attr(tag, "name", fname, sizeof(fname));
                 char *e = findi(s, "</textarea");
                 if (!e) break;
+                int k = 0;
+                for (const char *q = s; q < e && k < 500; ) {
+                    unsigned c = decode(&q);
+                    for (const char *r = ascii(c < 32 ? ' ' : c); *r && k < 500; r++) v[k++] = *r;
+                }
+                v[k] = 0;
                 s = e;
-                word("[text area]");
+                endline(0);
+                place(new_field(F_AREA, fname, v), "", 60);
+                endline(0);
             } else if (!strcmp(name, "q")) {
                 word("\"");
             } else if (in(name, " u ins ")) {
@@ -1171,48 +1205,51 @@ static void render(char *s) {
                 if (!close) attr(tag, "color", v, sizeof(v));
                 fontc = html_color(v);
             } else if (!strcmp(name, "form")) {
-                formact[0] = 0;
-                formfirst = nlinks;
-                if (!close) {
-                    int post = attr(tag, "method", val, 8) && !strcasecmp(val, "post");
-                    if (attr(tag, "action", val, URL) && val[0]) resolve(val, formact);
-                    else snprintf(formact, URL, "%s", cur);
-                    /* for POST, what follows the tab is sent as the request body */
-                    if (post && strlen(formact) < URL - 2) strcat(formact, "\t");
+                endline(1);
+                curform = -1;
+                if (!close && nforms < FORMS) {
+                    curform = nforms++;
+                    forms[curform].post = attr(tag, "method", val, 8) && !strcasecmp(val, "post");
+                    if (attr(tag, "action", val, URL) && val[0]) resolve(val, forms[curform].action);
+                    else snprintf(forms[curform].action, URL, "%s", cur);
                 }
             } else if (!close && !strcmp(name, "input")) {
-                char type[16] = "", field[64] = "";
+                char type[16] = "text", fname[64] = "", v[512] = "", d[2];
                 attr(tag, "type", type, sizeof(type));
-                attr(tag, "name", field, sizeof(field));
-                if (formact[0] && field[0] && (!strcasecmp(type, "hidden") || !strcasecmp(type, "submit"))) {
-                    char hv[128] = "";
-                    attr(tag, "value", hv, sizeof(hv));
-                    add_param(field, hv, formfirst);
+                attr(tag, "name", fname, sizeof(fname));
+                int has = attr(tag, "value", v, sizeof(v));
+                for (char *q = type; *q; q++) *q = tolower((unsigned char)*q);
+                if (!strcmp(type, "hidden")) new_field(F_HIDDEN, fname, v);
+                else if (!strcmp(type, "checkbox") || !strcmp(type, "radio")) {
+                    int f = new_field(type[0] == 'c' ? F_CHECK : F_RADIO, fname, has ? v : "on");
+                    if (f >= 0) fields[f].on = attr(tag, "checked", d, sizeof(d));
+                    place(f, "", 3);
+                } else if (!strcmp(type, "submit") || !strcmp(type, "image") || !strcmp(type, "button")) {
+                    char label[40];
+                    snprintf(label, sizeof(label), " %.30s ", has && v[0] ? v : "OK");
+                    if (strcmp(type, "button")) place(new_field(F_SUBMIT, fname, v), label, strlen(label));
+                } else if (strcmp(type, "reset") && strcmp(type, "file"))
+                    place(new_field(!strcmp(type, "password") ? F_PASS : F_TEXT, fname, v), "", 34);
+            } else if (!close && !strcmp(name, "button")) {
+                char fname[64] = "", v[128] = "", type[16] = "submit", label[40] = " ";
+                attr(tag, "name", fname, sizeof(fname));
+                attr(tag, "value", v, sizeof(v));
+                attr(tag, "type", type, sizeof(type));
+                char *e = findi(s, "</button");
+                if (!e) break;
+                int k = 1, inside = 0;
+                for (const char *q = s; q < e && k < 30; ) {
+                    if (*q == '<') inside = 1;
+                    if (*q == '>') { inside = 0; q++; continue; }
+                    if (inside) { q++; continue; }
+                    unsigned c = decode(&q);
+                    for (const char *r = ascii(c < 32 ? ' ' : c); *r && k < 30; r++) label[k++] = *r;
                 }
-                if (!strcasecmp(type, "checkbox") || !strcasecmp(type, "radio")) {
-                    char hv[128] = "on", d[2];
-                    int on = attr(tag, "checked", d, sizeof(d));
-                    attr(tag, "value", hv, sizeof(hv));
-                    if (on && formact[0] && field[0]) add_param(field, hv, formfirst);
-                    word((type[0] | 32) == 'c' ? (on ? "[x]" : "[_]") : (on ? "(o)" : "( )"));
-                    gap = 1;
-                }
-                if (formact[0] && field[0] && nlinks < LINKS &&
-                    (!type[0] || !strcasecmp(type, "text") || !strcasecmp(type, "search"))) {
-                    snprintf(links[nlinks++], URL, "form:%.400s%c%s=", formact,
-                             strpbrk(formact, "?\t") ? '&' : '?', field);
-                    endline(0);
-                    color = LINKC;
-                    char hint[40] = "Search...", label[80];
-                    attr(tag, "placeholder", hint, sizeof(hint));
-                    attr(tag, "value", hint, sizeof(hint));   /* keep the searched word in the box */
-                    snprintf(label, sizeof(label), " %-34.34s", hint);
-                    word(label);
-                    gap = 1;
-                    word(" Search ");
-                    color = BLACK;
-                    endline(0);
-                }
+                if (k == 1) { label[k++] = 'O'; label[k++] = 'K'; }
+                label[k++] = ' ';
+                label[k] = 0;
+                s = e;
+                if (!strcasecmp(type, "submit")) place(new_field(F_SUBMIT, fname, v), label, k);
             } else if (!strcmp(name, "img") || (!close && !strcmp(name, "video"))) {
                 /* lazy-loaded thumbnails keep the real address in data-src */
                 if (opt_img && (attr(tag, "data-src", val, URL) || attr(tag, "poster", val, URL) ||
@@ -1364,6 +1401,7 @@ static int dechunk(char *b, int n, int *done) {
     return w;
 }
 
+static char from[URL];   /* the page a form was sent from */
 static int partial;   /* the last reply was cut off, even after retrying */
 
 static int has_ext(const char *u, const char *list) {
@@ -1400,13 +1438,12 @@ static char *fetch(void) {
     int retries = 0;
     partial = 0;
     if (!strncmp(cur, "mass:", 5)) return local();
-    static char data[URL];   /* POST body, empty for an ordinary request */
-    data[0] = 0;
-    char *tab = strchr(cur, '\t');
-    if (tab) { snprintf(data, URL, "%s", tab + 1); *tab = 0; }
+    static char data[4096];   /* POST body, empty for an ordinary request */
+    strcpy(data, postbody);
+    postbody[0] = 0;
     for (int hop = 0; hop < 10; hop++) {
         if (check_stop()) return NULL;
-        char host[256], req[4096], extra[1800] = "", jarline[1500];
+        char host[256], req[8192], extra[2600] = "", jarline[1500];
         const char *p, *path;
         int tls = !strncmp(cur, "https://", 8);
         int port = tls ? 443 : 80, len = 0, n, s;
@@ -1436,6 +1473,7 @@ static char *fetch(void) {
         if (jarline[0]) snprintf(extra, sizeof(extra), "Cookie: %s\r\n", jarline);
         if (data[0]) snprintf(extra + strlen(extra), sizeof(extra) - strlen(extra), "Content-Type: application/x-www-form-urlencoded\r\n"
                               "Content-Length: %d\r\n", (int)strlen(data));
+        if (data[0] && from[0]) snprintf(extra + strlen(extra), sizeof(extra) - strlen(extra), "Referer: %s\r\n", from);
         n = snprintf(req, sizeof(req), "%s %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: %s\r\n"
                      "Accept: text/html,image/webp,*/*\r\nAccept-Encoding: identity\r\nConnection: close\r\n%s\r\n%s", data[0] ? "POST" : "GET", path, host,
                      /* S60Tube is made for Nokia phones and may refuse other browsers */
@@ -1642,10 +1680,110 @@ static void usb_page(void) {
     status(d ? "%d items" : "No USB drive", nfiles);
 }
 
+/* ---- downloads, saved in mass:/Downloads ---- */
+#define DLS 30
+static struct { char name[64], path[96], note[48]; int size, ok; } dls[DLS];
+static int ndls;
+
+/* value of one header of the last reply */
+static void header(const char *name, char *out, int max) {
+    char key[40];
+    out[0] = 0;
+    snprintf(key, sizeof(key), "\r\n%s:", name);
+    char *p = findi(page, key);
+    if (!p) return;
+    for (p += strlen(key); *p == ' '; p++);
+    snprintf(out, max, "%.*s", (int)strcspn(p, "\r\n"), p);
+}
+
+/* a sensible file name: what the server says, else the address, with the right ending */
+static void file_name(const char *url, const char *disp, const char *type, char *out) {
+    static const char *types[][2] = {{"text/html", "htm"}, {"text/plain", "txt"}, {"image/jpeg", "jpg"},
+        {"image/png", "png"}, {"image/gif", "gif"}, {"image/webp", "webp"}, {"audio/mpeg", "mp3"},
+        {"audio/mp3", "mp3"}, {"audio/wav", "wav"}, {"audio/x-wav", "wav"}, {"audio/ogg", "ogg"},
+        {"audio/flac", "flac"}, {"application/zip", "zip"}};
+    const char *p, *end;
+    char *f = strstr(disp, "filename=");
+    if (f) {
+        p = f + 9;
+        if (*p == '"') p++;
+        end = p + strcspn(p, "\";");
+    } else {
+        const char *h = strstr(url, "://");
+        h = h ? h + 3 : url;
+        end = h + strcspn(h, "?#");
+        for (p = end; p > h && p[-1] != '/'; p--);
+        if (p == h) p = end;   /* only a site name */
+    }
+    int n = 0;
+    for (; p < end && n < 50; p++)
+        out[n++] = isalnum((unsigned char)*p) || strchr("._-", *p) ? *p : '_';
+    out[n] = 0;
+    if (!n || out[0] == '.') strcpy(out, "file");
+    for (unsigned i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
+        if (strncasecmp(type, types[i][0], strlen(types[i][0]))) continue;
+        char *dot = strrchr(out, '.');
+        if (dot && (!strcasecmp(dot + 1, types[i][1]) || (!strcmp(types[i][1], "jpg") && !strcasecmp(dot, ".jpeg")))) break;
+        if (dot && (!strcasecmp(dot, ".php") || !strcasecmp(dot, ".asp") || !strcasecmp(dot, ".aspx") ||
+                    !strcasecmp(dot, ".cgi") || !strcasecmp(dot, ".html"))) *dot = 0;
+        snprintf(out + strlen(out), 8, ".%s", types[i][1]);
+        break;
+    }
+}
+
+/* writes the reply just fetched to the USB drive and notes the result */
+static void save_reply(const char *body) {
+    char type[80], disp[200], name[64];
+    header("Content-Type", type, sizeof(type));
+    header("Content-Disposition", disp, sizeof(disp));
+    file_name(cur, disp, type, name);
+    if (ndls == DLS) { memmove(dls, dls + 1, sizeof(dls[0]) * (DLS - 1)); ndls--; }
+    int k = ndls++;
+    memset(&dls[k], 0, sizeof(dls[k]));
+    snprintf(dls[k].name, sizeof(dls[k].name), "%s", name);
+    if (strncmp(page + 9, "200", 3)) { snprintf(dls[k].note, 48, "server said %.3s", page + 9); return; }
+    if (partial) { strcpy(dls[k].note, "incomplete or over 8 MB"); return; }
+    mkdir("mass:/Downloads", 0777);
+    /* never overwrite an older download */
+    for (int i = 1; i < 100; i++) {
+        if (i == 1) snprintf(dls[k].path, 96, "mass:/Downloads/%s", name);
+        else snprintf(dls[k].path, 96, "mass:/Downloads/%d_%s", i, name);
+        FILE *old = fopen(dls[k].path, "rb");
+        if (!old) break;
+        fclose(old);
+    }
+    FILE *f = fopen(dls[k].path, "wb");
+    if (!f) { strcpy(dls[k].note, "cannot write: check the USB drive"); return; }
+    int ok = fwrite(body, 1, blen, f) == (size_t)blen;
+    if (fclose(f)) ok = 0;
+    dls[k].size = blen;
+    dls[k].ok = ok;
+    if (!ok) strcpy(dls[k].note, "write failed: is the drive full?");
+}
+
+static void dl_page(void) {
+    static char html[DLS * 300 + 600];
+    int n = snprintf(html, sizeof(html), "<h2>Downloads</h2>");
+    if (!ndls) n += snprintf(html + n, 64, "<p>Nothing downloaded yet.</p>");
+    for (int i = ndls - 1; i >= 0; i--) {   /* newest first */
+        if (dls[i].ok)
+            n += snprintf(html + n, 280, "<p>%s - %d KB - saved<br><a href=dlo:%d>Open</a></p>",
+                          dls[i].name, (dls[i].size + 1023) / 1024, i);
+        else n += snprintf(html + n, 280, "<p>%s - FAILED: %s</p>", dls[i].name, dls[i].note);
+    }
+    snprintf(html + n, sizeof(html) - n, "<p><a href=set:folder>Open Downloads folder</a></p>");
+    scroll = 0;
+    internal = 1;
+    render(html);
+    internal = 0;
+    status("Downloads are in mass:/Downloads");
+}
+
 static void load(void) {
     static char old[URL];
     stop_loading = 0;
     if (!strncmp(cur, "usb:", 4)) { usb_page(); return; }
+    if (!strncmp(cur, "dl:", 3)) { dl_page(); return; }
     if (!strncmp(cur, "mass:", 5) && has_ext(cur, " png jpg jpeg gif bmp webp ")) {
         /* a picture: make a page that shows it */
         static char pic[URL * 6];
@@ -1659,6 +1797,19 @@ static void load(void) {
     if (!body) {
         if (stop_loading) status("Stopped");
         return;
+    }
+    /* not a web page: download it, like a normal browser */
+    if (!strncmp(cur, "http", 4)) {
+        char type[80], disp[200];
+        header("Content-Type", type, sizeof(type));
+        header("Content-Disposition", disp, sizeof(disp));
+        if (!strncasecmp(disp, "attachment", 10) ||
+            (type[0] && strncasecmp(type, "text/", 5) && !findi(type, "xml") && !findi(type, "json"))) {
+            save_reply(body);
+            strcpy(cur, "dl:");
+            dl_page();
+            return;
+        }
     }
     scroll = 0;
     strcpy(old, cur);
@@ -1862,10 +2013,11 @@ static void play(const char *url) {
 }
 
 static void visit(const char *to) {
-    if (is_audio(to)) { play(to); return; }
+    if (is_audio(to) && !strncmp(to, "mass:", 5)) { play(to); return; }
     static char next[URL];
     snprintf(next, URL, "%s", to);
     if (cur[0]) {
+        if (postbody[0]) snprintf(from, URL, "%s", cur);
         if (nhist == 16) { memmove(hist[0], hist[1], 15 * URL); nhist--; }
         strcpy(hist[nhist++], cur);
     }
@@ -1879,32 +2031,67 @@ static void back(void) {
     load();
 }
 
+static void encode(char *out, int max, const char *s) {
+    int n = strlen(out);
+    for (; *s && n < max - 4; s++) {
+        if (isalnum((unsigned char)*s) || strchr("-._", *s)) out[n++] = *s;
+        else if (*s == ' ') out[n++] = '+';
+        else n += snprintf(out + n, 4, "%%%02X", (unsigned char)*s);
+        out[n] = 0;
+    }
+}
+
+/* sends the form; button is the one pressed, or -1 for Enter */
+static void submit(int form, int button) {
+    static char data[4096], to[URL];
+    if (form < 0 || form >= nforms) { status("This button needs JavaScript"); return; }
+    data[0] = 0;
+    for (int f = 0; f < nfields; f++) {
+        int type = fields[f].type;
+        if (fields[f].form != form || !fields[f].name[0]) continue;
+        if ((type == F_CHECK || type == F_RADIO) && !fields[f].on) continue;
+        if (type == F_SUBMIT && f != button) continue;
+        /* Google's results need full JavaScript, so use FrogFind for them */
+        if (strstr(forms[form].action, "google.") && !strcmp(fields[f].name, "q")) {
+            static char keep[URL];
+            strcpy(keep, cur);
+            search(fields[f].value);
+            strcpy(to, cur);
+            strcpy(cur, keep);
+            visit(to);
+            return;
+        }
+        if (data[0] && strlen(data) < sizeof(data) - 2) strcat(data, "&");
+        encode(data, sizeof(data), fields[f].name);
+        if (strlen(data) < sizeof(data) - 2) strcat(data, "=");
+        encode(data, sizeof(data), fields[f].value);
+    }
+    snprintf(to, URL, "%s", forms[form].action);
+    if (forms[form].post) strcpy(postbody, data);
+    else {
+        to[strcspn(to, "?")] = 0;
+        snprintf(to + strlen(to), URL - strlen(to), "?%s", data);
+    }
+    visit(to);
+}
+
+/* Enter in a box: keep the text; a lone search box also sends itself */
+static void keep_text(int send) {
+    int f = editf, others = 0;
+    editing = 0;
+    editf = -1;
+    if (f < 0 || f >= nfields) return;
+    snprintf(fields[f].value, sizeof(fields[f].value), "%s", addr);
+    for (int i = 0; i < nfields; i++)
+        if (i != f && fields[i].form == fields[f].form && fields[i].type <= F_AREA) others = 1;
+    if (send && !others && fields[f].type == F_TEXT && fields[f].form >= 0) submit(fields[f].form, -1);
+}
+
 static void go(void) {
     static char to[URL];
+    if (editf >= 0) { keep_text(1); return; }
     editing = 0;
     if (!addr[0]) return;
-    /* something like google.com is always an address, even in a page's box */
-    if (!strchr(addr, ' ') && strchr(addr, '.')) formq[0] = 0;
-    if (formq[0]) {
-        /* Google's results need full JavaScript, so use FrogFind for them */
-        if (strstr(formq, "google.")) {
-            static char keep2[URL];
-            strcpy(keep2, cur);
-            search(addr);
-            strcpy(to, cur);
-            strcpy(cur, keep2);
-        } else {
-            int n = snprintf(to, URL, "%s", formq);
-            for (const char *q = addr; *q && n < URL - 4; q++) {
-                if (isalnum((unsigned char)*q)) to[n++] = *q;
-                else n += snprintf(to + n, URL - n, "%%%02X", (unsigned char)*q);
-            }
-            to[n] = 0;
-        }
-        formq[0] = 0;
-        visit(to);
-        return;
-    }
     if (strstr(addr, "://") || !strncmp(addr, "mass:", 5)) snprintf(to, URL, "%s", addr);
     else if (strchr(addr, ' ') || !strchr(addr, '.')) {
         static char keep[URL];
@@ -1938,10 +2125,10 @@ static void scroll_by(int move) {
 }
 
 static void settings_page(void) {
-    static char html[900];
+    static char html[1100];
     snprintf(html, sizeof(html), "<h1>Settings</h1><p>Click a line to change it.</p>"
              "<p><a href=set:js>JavaScript: %s</a></p><p><a href=set:img>Pictures: %s</a></p>"
-             "<p><a href=set:cookie>Cookies: %s</a></p><p><a href=set:css>Styles (CSS): %s</a></p><p><a href=set:usb>Open USB files</a></p><p><a href=set:close>Back to the page</a></p>",
+             "<p><a href=set:cookie>Cookies: %s</a></p><p><a href=set:css>Styles (CSS): %s</a></p><p><a href=set:usb>Open USB files</a></p><p><a href=set:dl>Downloads</a></p><p><a href=set:close>Back to the page</a></p>",
              opt_js ? "ON" : "OFF", opt_img ? "ON" : "OFF", opt_cookie ? "ON" : "OFF", opt_css ? "ON" : "OFF");
     editing = 0;
     scroll = 0;
@@ -1957,6 +2144,8 @@ static void setting(const char *s) {
     else if (!strcmp(s, "set:cookie")) opt_cookie = !opt_cookie;
     else if (!strcmp(s, "set:css")) opt_css = !opt_css;
     else if (!strcmp(s, "set:usb")) { visit("usb:mass:/"); return; }
+    else if (!strcmp(s, "set:dl")) { visit("dl:"); return; }
+    else if (!strcmp(s, "set:folder")) { visit("usb:mass:/Downloads/"); return; }
     else if (cur[0]) { load(); return; }
     else {
         static char empty[] = "<p>Press F4 or Triangle to type an address.</p>";
@@ -1978,19 +2167,38 @@ static void click(void) {
         else { snprintf(to, URL, "%s", files[i]); visit(to); }
         return;
     }
+    if (link && !strncmp(links[link - 1], "dlo:", 4)) {
+        int i = atoi(links[link - 1] + 4);
+        char to[URL];
+        if (i < 0 || i >= ndls || !dls[i].ok) return;
+        snprintf(to, URL, "%s", dls[i].path);
+        editing = 0;
+        if (is_audio(to) || has_ext(to, " png jpg jpeg gif bmp webp htm html txt ")) visit(to);
+        else status("This type of file cannot be opened");
+        return;
+    }
     if (link && !strncmp(links[link - 1], "set:", 4)) { setting(links[link - 1]); return; }
-    if (link && !strncmp(links[link - 1], "form:", 5)) {
-        /* pressing Search after typing sends it */
-        if (editing && addr[0] && !strcmp(formq, links[link - 1] + 5)) { go(); return; }
-        snprintf(formq, URL, "%s", links[link - 1] + 5);
-        editing = 1; addr[0] = 0;
+    if (editf >= 0 && editing) keep_text(0);   /* clicking elsewhere keeps what was typed */
+    if (link && !strncmp(links[link - 1], "fld:", 4)) {
+        int f = atoi(links[link - 1] + 4), type = fields[f].type;
+        if (type == F_SUBMIT) submit(fields[f].form, f);
+        else if (type == F_CHECK) fields[f].on = !fields[f].on;
+        else if (type == F_RADIO) {
+            for (int i = 0; i < nfields; i++)
+                if (fields[i].type == F_RADIO && fields[i].form == fields[f].form && !strcmp(fields[i].name, fields[f].name))
+                    fields[i].on = i == f;
+        } else {
+            editf = f;
+            editing = 1;
+            snprintf(addr, URL, "%s", fields[f].value);
+        }
         return;
     }
     int gobtn = py >= 14 && py < 40 && px >= 566 && px < 616;
-    if (py < TOP && !(gobtn && editing)) formq[0] = 0;
+    if (py < TOP && !(gobtn && editing)) editf = -1;
     if (py >= 16 && py < 38 && px >= 24 && px < 72) { editing = 0; back(); }
     else if (py >= 16 && py < 38 && px >= 80 && px < 562) { editing = 1; addr[0] = 0; }
-    else if (py >= 14 && py < 40 && px >= 566 && px < 616) { if (editing) go(); else { editing = 1; addr[0] = 0; } }
+    else if (gobtn) { if (editing) go(); else { editing = 1; addr[0] = 0; } }
     else if (link) { editing = 0; visit(links[link - 1]); }
 }
 
@@ -2005,31 +2213,17 @@ static char typed(int k, int shift) {
 
 static char padbuf[256] __attribute__((aligned(64)));
 
-/* save a link, or this page, to the USB flash drive */
+/* save a link, or this page, then show the Downloads page */
 static void download(const char *url) {
-    static char old[URL], path[96];
-    char name[64];
-    int n = 0;
-    if (!url[0] || !strncmp(url, "form:", 5) || !strncmp(url, "set:", 4) || !strncmp(url, "usb:", 4)) return;
+    static char old[URL];
+    if (!url[0] || strncmp(url, "http", 4)) { status("Nothing to download here"); return; }
     stop_loading = 0;
     strcpy(old, cur);
     snprintf(cur, URL, "%s", url);
     char *body = fetch();
-    const char *host = strstr(cur, "://"), *p = strrchr(cur, '/');
-    if (p && host && p > host + 2)
-        for (p++; *p && *p != '?' && *p != '#' && n < 60; p++)
-            name[n++] = isalnum((unsigned char)*p) || strchr("._-", *p) ? *p : '_';
-    name[n] = 0;
+    if (body) save_reply(body);
     strcpy(cur, old);
-    if (!body) return;
-    if (strncmp(page + 9, "200", 3)) { status("Server refused the download"); return; }
-    if (partial) { status("Download incomplete (limit 4 MB)"); return; }
-    snprintf(path, sizeof(path), "mass:/%s", n ? name : "page.htm");
-    FILE *f = fopen(path, "wb");
-    if (!f) { status("No USB flash drive found"); return; }
-    int ok = fwrite(body, 1, blen, f) == (size_t)blen;
-    if (fclose(f)) ok = 0;
-    status(ok ? "Saved %s" : "Could not save %s", path);
+    if (body) visit("dl:");
 }
 
 /* what to save: the photo under the pointer, else the link, else the page */
@@ -2085,7 +2279,7 @@ static void browse(void) {
         int move = 0;
         if (down & PAD_L1) move = -(BOT - TOP - 24);
         if (down & PAD_R1) move = BOT - TOP - 24;
-        if (down & PAD_TRIANGLE) { formq[0] = 0; editing = 1; addr[0] = 0; dirty = 1; }
+        if (down & PAD_TRIANGLE) { editf = -1; editing = 1; addr[0] = 0; dirty = 1; }
         if (down & PAD_CIRCLE) { editing = 0; back(); dirty = 1; }
         if (down & PAD_CROSS) { click(); dirty = 1; }
         if (down & PAD_SQUARE) { download(target()); dirty = 1; }
@@ -2105,18 +2299,19 @@ static void browse(void) {
             if (!on || bit) continue;
             dirty = 1;
             if (k.key == 0x3B) { download(target()); dirty = 0; } /* F2 */
+            else if (k.key == 0x3F) { editing = 0; visit("dl:"); }   /* F6: Downloads */
             else if (k.key == 0x44) { editing = 0; visit("usb:mass:/"); }   /* F11: USB files */
             else if (k.key == 0x45) toggle_480p();                  /* F12 */
             else if (k.key == 0x3C) settings_page();                /* F3 */
             else if (k.key == 0x3A) click();                                      /* F1 */
-            else if (k.key == 0x3D) { formq[0] = 0; editing = 1; addr[0] = 0; } /* F4 */
+            else if (k.key == 0x3D) { editf = -1; editing = 1; addr[0] = 0; } /* F4 */
             else if (k.key == 0x3E) { editing = 0; back(); }                 /* F5 */
             else if (k.key == 0x42) { stop_loading = 1; status("Stopped"); } /* F9: Stop */
             else if (k.key == 0x43) { if (cur[0]) { editing = 0; load(); } } /* F10: Reload */
             else {
                 char c = typed(k.key, shift);
                 if (!c) continue;
-                if (!editing) { formq[0] = 0; editing = 1; addr[0] = 0; if (c == '\n') continue; }
+                if (!editing) { editf = -1; editing = 1; addr[0] = 0; if (c == '\n') continue; }
                 n = strlen(addr);
                 if (c == '\n') go();
                 else if (c == 27) editing = 0;
@@ -2189,8 +2384,8 @@ int main(void) {
     wolfSSL_CTX_set_verify(ctx, WOLFSSL_VERIFY_NONE, 0);
     wolfSSL_CTX_SetIORecv(ctx, net_recv);
     wolfSSL_CTX_SetIOSend(ctx, net_send);
-    static char home[] = "<h1>PS2 Browser - version 16 (HTML 4.01 + CSS)</h1><p>Type words to search, or an address, then press Enter.</p>"
-        "<ul><li>Arrows: move pointer<li>F1: click<li>F2: download<li>F3 or START: settings<li>F4: new address<li>F5: back<li>F9: stop loading<li>F10: reload<li>F11: USB files<li>Hold Page Up/Down: scroll</ul>"
+    static char home[] = "<h1>PS2 Browser - version 20 (HTML 4.01 + CSS)</h1><p>Type words to search, or an address, then press Enter.</p>"
+        "<ul><li>Arrows: move pointer<li>F1: click<li>F2: download<li>F3 or START: settings<li>F4: new address<li>F5: back<li>F6: downloads<li>F9: stop loading<li>F10: reload<li>F11: USB files<li>Hold Page Up/Down: scroll</ul>"
         "<script>document.write('<p>JavaScript engine: Duktape active!</p>');</script>";
     render(home);
     present();

@@ -1066,6 +1066,8 @@ static void go(void) {
     static char to[URL];
     editing = 0;
     if (!addr[0]) return;
+    /* something like google.com is always an address, even in a page's box */
+    if (!strchr(addr, ' ') && strchr(addr, '.')) formq[0] = 0;
     if (formq[0]) {
         /* Google's results need full JavaScript, so use FrogFind for them */
         if (strstr(formq, "google.")) {
@@ -1250,7 +1252,7 @@ static void browse(void) {
             else {
                 char c = typed(k.key, shift);
                 if (!c) continue;
-                if (!editing) { editing = 1; addr[0] = 0; if (c == '\n') continue; }
+                if (!editing) { formq[0] = 0; editing = 1; addr[0] = 0; if (c == '\n') continue; }
                 n = strlen(addr);
                 if (c == '\n') go();
                 else if (c == 27) editing = 0;

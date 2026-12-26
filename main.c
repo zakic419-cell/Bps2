@@ -1600,7 +1600,7 @@ static char *fetch(void) {
 
 /* words instead of an address: search with FrogFind (plain HTTP) */
 static void search(const char *q) {
-    int n = snprintf(cur, URL, "http://frogfind.com/?q=");
+    int n = snprintf(cur, URL, "https://lite.duckduckgo.com/lite/?q=");
     for (; *q && n < URL - 4; q++) {
         if (isalnum((unsigned char)*q)) cur[n++] = *q;
         else n += snprintf(cur + n, URL - n, "%%%02X", (unsigned char)*q);
@@ -2190,6 +2190,22 @@ static void play_video(const char *path) {
 }
 
 static void visit(const char *to) {
+    /* DuckDuckGo wraps every result in a redirect: go straight to the real address */
+    const char *wrapped = strstr(to, "duckduckgo.com/l/?uddg=");
+    if (wrapped) {
+        static char real[URL];
+        int n = 0;
+        for (const char *p = wrapped + 23; *p && *p != '&' && n < URL - 1; p++) {
+            unsigned v;
+            if (*p == '%' && isxdigit((unsigned char)p[1]) && isxdigit((unsigned char)p[2])) {
+                sscanf(p + 1, "%2x", &v);
+                real[n++] = v;
+                p += 2;
+            } else real[n++] = *p;
+        }
+        real[n] = 0;
+        to = real;
+    }
     if (has_ext(to, " mpg mpeg ")) {
         if (!strncmp(to, "mass:", 5)) { play_video(to); return; }
     }
@@ -2684,7 +2700,7 @@ int main(void) {
     wolfSSL_CTX_set_verify(ctx, WOLFSSL_VERIFY_NONE, 0);
     wolfSSL_CTX_SetIORecv(ctx, net_recv);
     wolfSSL_CTX_SetIOSend(ctx, net_send);
-    static char home[] = "<h1>PS2 Browser - version 24 (HTML 4.01 + CSS)</h1><p>Type words to search, or an address, then press Enter.</p>"
+    static char home[] = "<h1>PS2 Browser - version 25 (HTML 4.01 + CSS)</h1><p>Type words to search, or an address, then press Enter.</p>"
         "<ul><li>Arrows: move pointer<li>F1: click<li>F2: download<li>F3 or START: settings<li>F4: new address<li>F5: back<li>F6: downloads<li>F9: stop loading<li>F10: reload<li>F11: USB files<li>Hold Page Up/Down: scroll</ul>"
         "<script>document.write('<p>JavaScript engine: Duktape active!</p>');</script>";
     render(home);

@@ -28,7 +28,7 @@ jobs:
             --enable-swresample --enable-protocol=file --enable-demuxer=mov \
             --enable-decoder=h263,mpeg4,h264,aac,amrnb,amrwb --enable-parser=h263,mpeg4video,h264,aac \
             --enable-encoder=mpeg1video,mp2 --enable-muxer=mpeg1system \
-            --extra-cflags="-D_EE -G0 -O2 -I$PS2SDK/ee/include -I$PS2SDK/common/include" \
+            --extra-cflags="-D_EE -G0 -O2 -Wno-incompatible-pointer-types -I$PS2SDK/ee/include -I$PS2SDK/common/include" \
             --extra-ldflags="-T$PS2SDK/ee/startup/linkfile -L$PS2SDK/ee/lib" || (tail -50 ffbuild/config.log; exit 1)
           make -j4 && make install
       - run: make

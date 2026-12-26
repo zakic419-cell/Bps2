@@ -115,11 +115,15 @@ static char text[TEXT];
 static int nitems, ntext, scroll, px = 320, py = 224, editing;
 static char addr[URL], msg[80];
 /* forms: every box keeps what was typed until a button sends it */
-enum { F_TEXT, F_PASS, F_AREA, F_HIDDEN, F_CHECK, F_RADIO, F_SUBMIT };
+enum { F_TEXT, F_PASS, F_AREA, F_HIDDEN, F_CHECK, F_RADIO, F_SUBMIT, F_SELECT, F_FILE };
 #define FIELDS 100
 #define FORMS 16
-static struct { short form, type, on; char name[64], value[512]; } fields[FIELDS];
-static struct { char action[URL]; int post; } forms[FORMS];
+static struct { short form, type, on, opt, nopt, sel; char name[64], value[512]; } fields[FIELDS];
+static char optpool[16384];     /* "label\0value\0" for every <option> */
+static int optlen;
+static char *postraw;            /* a form with a file in it */
+static int postrawlen;
+static struct { char action[URL]; int post, multi; } forms[FORMS];
 static int nfields, nforms, curform = -1;
 static int editf = -1;           /* the box being typed in, or -1 */
 static char postbody[4096];      /* sent with the next request */
@@ -216,6 +220,13 @@ static int luma(u32 c) {   /* colours are stored as BGR */
     return ((c & 255) * 3 + (c >> 8 & 255) * 6 + (c >> 16 & 255)) / 10;
 }
 
+/* the label of option n of a list */
+static const char *option(int f, int n) {
+    const char *p = optpool + fields[f].opt;
+    while (n--) { p += strlen(p) + 1; p += strlen(p) + 1; }
+    return p;
+}
+
 static void paint(void) {
     rect(0, 0, W, H, pagebg);
     for (int n = 0; n < nitems; n++) {
@@ -244,9 +255,22 @@ static void paint(void) {
                 draw(24 + it->x, y, mark, BLACK, 1, TOP, BOT);
                 continue;
             }
+            if (type == F_SELECT || type == F_FILE) {
+                char box[80];
+                const char *v = fields[f].value;
+                if (type == F_SELECT) v = fields[f].nopt ? option(f, fields[f].sel) : "";
+                else if (!v[0]) v = "Choose file";
+                else if (strrchr(v, '/')) v = strrchr(v, '/') + 1;
+                snprintf(box, sizeof(box), "%.*s", bw / 8 - (type == F_SELECT ? 2 : 0), v);
+                rect(22 + it->x, y - 2, bw + 4, 16, 0x606060);
+                rect(24 + it->x, y, bw, 12, 0xD0D0D0);
+                draw(24 + it->x, y, box, BLACK, 1, TOP, BOT);
+                if (type == F_SELECT) draw(24 + it->x + bw - 8, y, "v", BLACK, 1, TOP, BOT);
+                continue;
+            }
             rect(22 + it->x, y - 2, bw + 4, 16, f == editf && editing ? LINKC : 0x606060);
-            rect(24 + it->x, y, bw, 12, type == F_SUBMIT ? 0x404040 : WHITE);
-            if (type == F_SUBMIT) { draw(24 + it->x, y, s, WHITE, 1, TOP, BOT); continue; }
+            rect(24 + it->x, y, bw, 12, type == F_SUBMIT ? 0xD0D0D0 : WHITE);
+            if (type == F_SUBMIT) { draw(24 + it->x, y, s, BLACK, 1, TOP, BOT); continue; }
             const char *v = f == editf && editing ? addr : fields[f].value;
             int len = strlen(v), room = bw / 8 - 1;
             char box[80];
@@ -282,8 +306,9 @@ static void paint(void) {
     draw(24, BOT + 1, msg, BLACK, 1, 0, H);
 }
 
-static void flip(void) {
+static void flip_rows(int from, int to) {
     for (int y = 0; y < H; y += 64) {
+        if (y + 64 <= from || y >= to) continue;
         int qwc = W * 64 / 4;
         pkt[0] = 4 | (1ULL << 60); pkt[1] = 0xE;
         pkt[2] = 10ULL << 48; pkt[3] = 0x50;
@@ -297,6 +322,8 @@ static void flip(void) {
         dma_channel_wait(DMA_CHANNEL_GIF, 0);
     }
 }
+
+static void flip(void) { flip_rows(0, H); }
 
 static void present(void) {
     u32 under[12 * 12];
@@ -1030,7 +1057,7 @@ static void render(char *s) {
     nstk = csize = 0;
     ccolor = acolor = -1;
     pagebg = 0xFFFFFF;
-    nfields = nforms = 0;
+    nfields = nforms = optlen = 0;
     curform = editf = -1;
     nlinks = col = gap = 0;
     nitems = ntext = docy = 0;
@@ -1136,36 +1163,40 @@ static void render(char *s) {
                 attr(tag, "alt", label, sizeof(label));
                 if (attr(tag, "href", val, URL)) linkline(label, val);
             } else if (!close && !strcmp(name, "select")) {
-                char field[64] = "", first[64] = "", fval[128] = "";
+                char field[64] = "";
                 attr(tag, "name", field, sizeof(field));
                 char *e = findi(s, "</select");
                 if (!e) break;
                 char saved = *e;
                 *e = 0;
-                for (char *o = s; (o = findi(o, "<option")); o += 7) {
+                int f = new_field(F_SELECT, field, ""), width = 6;
+                if (f >= 0) fields[f].opt = optlen;
+                for (char *o = s; f >= 0 && (o = findi(o, "<option")); o += 7) {
                     char *gt = strchr(o, '>');
                     if (!gt) break;
-                    char ot[256], d[2];
+                    char ot[256], d[2], label[41], v[128];
                     snprintf(ot, sizeof(ot), "%.*s", (int)(gt - o - 1), o + 1);
-                    int sel = attr(ot, "selected", d, sizeof(d));
-                    if (first[0] && !sel) continue;
                     int k = 0;
                     for (const char *q = gt + 1; *q && *q != '<' && k < 40; ) {
                         unsigned c = decode(&q);
-                        for (const char *r = ascii(c < 32 ? ' ' : c); *r && k < 40; r++) first[k++] = *r;
+                        for (const char *r = ascii(c < 32 ? ' ' : c); *r && k < 40; r++) label[k++] = *r;
                     }
-                    while (k && first[k - 1] == ' ') k--;
-                    first[k] = 0;
-                    if (!attr(ot, "value", fval, sizeof(fval))) snprintf(fval, sizeof(fval), "%s", first);
-                    if (sel) break;
+                    while (k && label[k - 1] == ' ') k--;
+                    label[k] = 0;
+                    if (!attr(ot, "value", v, sizeof(v))) snprintf(v, sizeof(v), "%s", label);
+                    if (optlen + k + strlen(v) + 2 > sizeof(optpool)) break;
+                    if (attr(ot, "selected", d, sizeof(d))) fields[f].sel = fields[f].nopt;
+                    if (!fields[f].nopt || fields[f].sel == fields[f].nopt) snprintf(fields[f].value, 512, "%s", v);
+                    strcpy(optpool + optlen, label);
+                    optlen += k + 1;
+                    strcpy(optpool + optlen, v);
+                    optlen += strlen(v) + 1;
+                    fields[f].nopt++;
+                    if (k + 3 > width) width = k + 3;
                 }
                 *e = saved;
                 s = e;
-                new_field(F_HIDDEN, field, fval);
-                char box[70];
-                snprintf(box, sizeof(box), "[%s v]", first);
-                word(box);
-                gap = 1;
+                place(f, "", width);
             } else if (!close && !strcmp(name, "textarea")) {
                 char fname[64] = "", v[512] = "";
                 attr(tag, "name", fname, sizeof(fname));
@@ -1216,6 +1247,7 @@ static void render(char *s) {
                 if (!close && nforms < FORMS) {
                     curform = nforms++;
                     forms[curform].post = attr(tag, "method", val, 8) && !strcasecmp(val, "post");
+                    forms[curform].multi = attr(tag, "enctype", val, 40) && findi(val, "multipart");
                     if (attr(tag, "action", val, URL) && val[0]) resolve(val, forms[curform].action);
                     else snprintf(forms[curform].action, URL, "%s", cur);
                 }
@@ -1233,8 +1265,13 @@ static void render(char *s) {
                 } else if (!strcmp(type, "submit") || !strcmp(type, "image") || !strcmp(type, "button")) {
                     char label[40];
                     snprintf(label, sizeof(label), " %.30s ", has && v[0] ? v : "OK");
-                    if (strcmp(type, "button")) place(new_field(F_SUBMIT, fname, v), label, strlen(label));
-                } else if (strcmp(type, "reset") && strcmp(type, "file"))
+                    int f = new_field(F_SUBMIT, fname, v);
+                    /* a plain button belongs to the page's script, not to the form */
+                    if (f >= 0 && !strcmp(type, "button")) fields[f].form = -1;
+                    place(f, label, strlen(label));
+                } else if (!strcmp(type, "file"))
+                    place(new_field(F_FILE, fname, ""), "", 30);
+                else if (strcmp(type, "reset"))
                     place(new_field(!strcmp(type, "password") ? F_PASS : F_TEXT, fname, v), "", 34);
             } else if (!close && !strcmp(name, "button")) {
                 char fname[64] = "", v[128] = "", type[16] = "submit", label[40] = " ";
@@ -1255,7 +1292,9 @@ static void render(char *s) {
                 label[k++] = ' ';
                 label[k] = 0;
                 s = e;
-                if (!strcasecmp(type, "submit")) place(new_field(F_SUBMIT, fname, v), label, k);
+                int f = new_field(F_SUBMIT, fname, v);
+                if (f >= 0 && strcasecmp(type, "submit")) fields[f].form = -1;
+                place(f, label, k);
             } else if (!strcmp(name, "img") || (!close && !strcmp(name, "video"))) {
                 /* lazy-loaded thumbnails keep the real address in data-src */
                 if (opt_img && (attr(tag, "data-src", val, URL) || attr(tag, "poster", val, URL) ||
@@ -1447,6 +1486,11 @@ static char *fetch(void) {
     static char data[4096];   /* POST body, empty for an ordinary request */
     strcpy(data, postbody);
     postbody[0] = 0;
+    static char *raw;        /* upload being sent */
+    free(raw);
+    raw = postraw;
+    postraw = NULL;
+    int rawlen = raw ? postrawlen : 0;
     for (int hop = 0; hop < 10; hop++) {
         if (check_stop()) return NULL;
         char host[256], req[8192], extra[2600] = "", jarline[1500];
@@ -1480,8 +1524,11 @@ static char *fetch(void) {
         if (data[0]) snprintf(extra + strlen(extra), sizeof(extra) - strlen(extra), "Content-Type: application/x-www-form-urlencoded\r\n"
                               "Content-Length: %d\r\n", (int)strlen(data));
         if (data[0] && from[0]) snprintf(extra + strlen(extra), sizeof(extra) - strlen(extra), "Referer: %s\r\n", from);
+        if (rawlen) snprintf(extra + strlen(extra), sizeof(extra) - strlen(extra),
+                             "Content-Type: multipart/form-data; boundary=ps2form7d81\r\nContent-Length: %d\r\nReferer: %s\r\n",
+                             rawlen, from);
         n = snprintf(req, sizeof(req), "%s %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: %s\r\n"
-                     "Accept: text/html,image/webp,*/*\r\nAccept-Encoding: identity\r\nConnection: close\r\n%s\r\n%s", data[0] ? "POST" : "GET", path, host,
+                     "Accept: text/html,image/webp,*/*\r\nAccept-Encoding: identity\r\nConnection: close\r\n%s\r\n%s", data[0] || rawlen ? "POST" : "GET", path, host,
                      /* S60Tube is made for Nokia phones and may refuse other browsers */
                      strstr(host, "s60tube") ? "Mozilla/5.0 (SymbianOS/9.2; U; Series60/3.1 NokiaE51-1/200.34.36; "
                      "Profile/MIDP-2.0 Configuration/CLDC-1.1) AppleWebKit/413 (KHTML, like Gecko) Safari/413"
@@ -1501,10 +1548,14 @@ static char *fetch(void) {
                 return NULL;
             }
             wolfSSL_write(ssl, req, n);
+            for (int at = 0, w; at < rawlen && !check_stop(); at += w)
+                if ((w = wolfSSL_write(ssl, raw + at, rawlen - at > 8192 ? 8192 : rawlen - at)) <= 0) break;
             while (len < PAGE_MAX && !check_stop() && (n = wolfSSL_read(ssl, page + len, PAGE_MAX - len)) > 0) len += n;
             wolfSSL_free(ssl);
         } else {
             send(s, req, n, 0);
+            for (int at = 0, w; at < rawlen && !check_stop(); at += w)
+                if ((w = send(s, raw + at, rawlen - at > 8192 ? 8192 : rawlen - at, 0)) <= 0) break;
             while (len < PAGE_MAX && !check_stop() && (n = recv(s, page + len, PAGE_MAX - len, 0)) > 0) len += n;
         }
         disconnect(s);
@@ -1531,7 +1582,7 @@ static char *fetch(void) {
                 blen = dechunk(body, blen, &done);
                 cut = !done;
             } else if (cl) cut = blen < atoi(cl + 17);
-            if (cut && len < PAGE_MAX && retries < 2) { retries++; hop--; continue; }
+            if (cut && len < PAGE_MAX && retries < 2 && !data[0] && !rawlen) { retries++; hop--; continue; }
             partial = cut || len >= PAGE_MAX;
             return body;
         }
@@ -1541,6 +1592,7 @@ static char *fetch(void) {
         resolve(to, next);
         strcpy(cur, next);
         data[0] = 0;   /* follow redirects with an ordinary request */
+        rawlen = 0;
     }
     status("Too many redirects");
     return NULL;
@@ -2018,29 +2070,70 @@ static void play(const char *url) {
     status(afmt.freq ? "Stopped playing" : "Cannot play this file");
 }
 
-static int clamp(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
+static int vtop, vbottom;   /* screen rows the picture covers */
 
-/* one decoded frame, stretched to fill the screen, straight into fb */
+/* one decoded frame, stretched to the screen; each source dot is converted once */
 static void show_frame(const plm_frame_t *f) {
-    static int xmap[W];
+    static short ly[256], rv[256], gu[256], gv[256], bu[256];
+    static unsigned char cl[1024];
+    static u32 row[1024];
+    static int xmap[W], ready;
+    if (!ready) {
+        for (int i = 0; i < 256; i++) {
+            ly[i] = (298 * (i - 16)) >> 8;
+            rv[i] = (409 * (i - 128)) >> 8;
+            gu[i] = (100 * (i - 128)) >> 8;
+            gv[i] = (208 * (i - 128)) >> 8;
+            bu[i] = (516 * (i - 128)) >> 8;
+        }
+        for (int i = 0; i < 1024; i++) cl[i] = i < 384 ? 0 : i > 639 ? 255 : i - 384;
+        ready = 1;
+    }
     int w = f->width, h = f->height;
+    if (w < 2 || w > 1024 || h < 2) return;
     int dw = W, dh = H * 4 * h / (3 * w);   /* the TV shows 640x448 as 4:3 */
     if (dh > H) { dh = H; dw = W * 3 * w / (4 * h); if (dw > W) dw = W; }
-    int left = (W - dw) / 2, top = (H - dh) / 2;
+    int left = (W - dw) / 2, top = (H - dh) / 2, last = -1;
     for (int x = 0; x < dw; x++) xmap[x] = x * w / dw;
+    vtop = top;
+    vbottom = top + dh;
     for (int j = 0; j < dh; j++) {
         int sy = j * h / dh;
+        u32 *out = &fb[(top + j) * W + left];
+        if (sy == last) { memcpy(out, out - W, dw * 4); continue; }   /* same line again */
+        last = sy;
         const uint8_t *yp = f->y.data + sy * f->y.width;
         const uint8_t *cb = f->cb.data + (sy / 2) * f->cb.width;
         const uint8_t *cr = f->cr.data + (sy / 2) * f->cr.width;
-        u32 *out = &fb[(top + j) * W + left];
-        for (int x = 0; x < dw; x++) {
-            int sx = xmap[x], l = (yp[sx] - 16) * 298, u = cb[sx / 2] - 128, v = cr[sx / 2] - 128;
-            int r = clamp((l + 409 * v) >> 8), g = clamp((l - 100 * u - 208 * v) >> 8), b = clamp((l + 516 * u) >> 8);
-            out[x] = b << 16 | g << 8 | r;
+        for (int x = 0; x < w - 1; x += 2) {   /* two dots share one colour */
+            int u = cb[x / 2], v = cr[x / 2];
+            const unsigned char *r = cl + 384 + rv[v], *g = cl + 384 - gu[u] - gv[v], *b = cl + 384 + bu[u];
+            int l = ly[yp[x]];
+            row[x] = b[l] << 16 | g[l] << 8 | r[l];
+            l = ly[yp[x + 1]];
+            row[x + 1] = b[l] << 16 | g[l] << 8 | r[l];
         }
+        if (w & 1) row[w - 1] = row[w - 2];
+        for (int x = 0; x < dw; x++) out[x] = row[xmap[x]];
     }
 }
+
+/* keeps the sound a quarter second ahead of the real clock */
+static void feed_sound(plm_t *plm, double now, double *heard) {
+    static short pcm[PLM_AUDIO_SAMPLES_PER_FRAME * 2];
+    while (*heard < now + 0.25 && audsrv_available() >= (int)sizeof(pcm)) {
+        plm_samples_t *a = plm_decode_audio(plm);
+        if (!a) break;
+        for (int i = 0; i < (int)a->count * 2; i++) {
+            float v = a->interleaved[i] * 32767.0f;
+            pcm[i] = v > 32767.0f ? 32767 : v < -32768.0f ? -32768 : (short)v;
+        }
+        audsrv_play_audio((const char *)pcm, a->count * 4);
+        *heard += (double)a->count / afmt.freq;
+    }
+}
+
+static double since(clock_t start) { return (double)(clock() - start) / CLOCKS_PER_SEC; }
 
 /* F9 or Circle stops the video */
 static int video_stop(void) {
@@ -2053,7 +2146,6 @@ static int video_stop(void) {
 
 /* MPEG-1 video with MP2 sound, read from the drive a piece at a time */
 static void play_video(const char *path) {
-    static short pcm[PLM_AUDIO_SAMPLES_PER_FRAME * 2];
     stop_loading = 0;
     status("Opening video... (F9 stop)");
     plm_t *plm = plm_create_with_filename(path);
@@ -2072,6 +2164,7 @@ static void play_video(const char *path) {
     }
     plm_set_audio_enabled(plm, sound);
     rect(0, 0, W, H, BLACK);
+    flip();
     clock_t start = clock();
     double heard = 0, first = -1;
     int skipped = 0;
@@ -2079,26 +2172,16 @@ static void play_video(const char *path) {
     while (!video_stop() && (f = plm_decode_video(plm))) {
         if (first < 0) first = f->time;
         double due = f->time - first;
-        /* keep a little sound queued, never far ahead of the picture */
-        while (sound && heard < due + 0.3 && audsrv_available() >= (int)sizeof(pcm)) {
-            plm_samples_t *a = plm_decode_audio(plm);
-            if (!a) break;
-            for (int i = 0; i < (int)a->count * 2; i++) {
-                float v = a->interleaved[i] * 32767.0f;
-                pcm[i] = v > 32767.0f ? 32767 : v < -32768.0f ? -32768 : (short)v;
-            }
-            audsrv_play_audio((const char *)pcm, a->count * 4);
-            heard += (double)a->count / afmt.freq;
-        }
-        double now = (double)(clock() - start) / CLOCKS_PER_SEC;
-        if (now > due + 0.1 && skipped < 4) { skipped++; continue; }   /* running late */
-        while (now < due) {
+        /* the sound follows the clock; a slow picture drops frames to catch up */
+        if (sound) feed_sound(plm, since(start), &heard);
+        if (since(start) > due + 0.08 && skipped < 11) { skipped++; continue; }
+        while (since(start) < due) {
+            if (sound) feed_sound(plm, since(start), &heard);
             usleep(2000);
-            now = (double)(clock() - start) / CLOCKS_PER_SEC;
         }
         skipped = 0;
         show_frame(f);
-        flip();
+        flip_rows(vtop, vbottom);
     }
     if (sound) audsrv_stop_audio();
     plm_destroy(plm);
@@ -2138,6 +2221,113 @@ static void encode(char *out, int max, const char *s) {
     }
 }
 
+/* a list of the USB drive over the page; the page and what was typed stay */
+static int pick_file(char *out, int max) {
+    static char names[200][128];
+    static char folder[200];
+    char dir[URL] = "mass:/";
+    struct padButtonStatus b;
+    unsigned last = 0xffff;
+    for (;;) {
+        int n = 0, at = 0, chosen = -1;
+        if (strcmp(dir, "mass:/")) { strcpy(names[0], ".."); folder[0] = 1; n = 1; }
+        DIR *d = opendir(dir);
+        struct dirent *e;
+        while (d && n < 200 && (e = readdir(d))) {
+            struct stat st;
+            char full[URL];
+            if (e->d_name[0] == '.' || strlen(e->d_name) > 126) continue;
+            snprintf(full, URL, "%s%s", dir, e->d_name);
+            strcpy(names[n], e->d_name);
+            folder[n++] = !stat(full, &st) && S_ISDIR(st.st_mode);
+        }
+        if (d) closedir(d);
+        int draw_it = 1;
+        while (chosen < 0) {
+            if (draw_it) {
+                rect(0, 0, W, H, WHITE);
+                draw(24, 20, "Choose a file (Enter / Cross), cancel (Esc / Circle)", LINKC, 1, 0, H);
+                draw(24, 36, d ? dir : "No USB drive found", BLACK, 1, 0, H);
+                for (int i = at / 22 * 22; i < n && i < at / 22 * 22 + 22; i++) {
+                    char line[80];
+                    int y = 60 + (i % 22) * 16;
+                    snprintf(line, sizeof(line), "%.68s%s", names[i], folder[i] ? "/" : "");
+                    if (i == at) rect(20, y - 3, 600, 15, LINKC);
+                    draw(24, y, line, i == at ? WHITE : BLACK, 1, 0, H);
+                }
+                flip();
+                draw_it = 0;
+            }
+            int step = 0, ok = 0, quit = 0;
+            struct PS2KbdRawKey k;
+            while (PS2KbdReadRaw(&k) > 0) {
+                if (k.state != PS2KBD_RAWKEY_DOWN) continue;
+                if (k.key == 0x52) step--;
+                if (k.key == 0x51) step++;
+                if (k.key == 0x28 || k.key == 0x58 || k.key == 0x3A) ok = 1;
+                if (k.key == 0x29) quit = 1;
+            }
+            int st = padGetState(0, 0);
+            if ((st == PAD_STATE_STABLE || st == PAD_STATE_FINDCTP1) && padRead(0, 0, &b)) {
+                unsigned held = 0xffff ^ b.btns, down = held & ~last;
+                last = held;
+                if (down & PAD_UP) step--;
+                if (down & PAD_DOWN) step++;
+                if (down & PAD_CROSS) ok = 1;
+                if (down & PAD_CIRCLE) quit = 1;
+            }
+            if (quit) return 0;
+            if (step && n) { at = (at + step % n + n) % n; draw_it = 1; }
+            if (ok && n) chosen = at;
+            usleep(16000);
+        }
+        if (!folder[chosen]) { snprintf(out, max, "%s%s", dir, names[chosen]); return 1; }
+        if (!strcmp(names[chosen], "..")) {
+            dir[strlen(dir) - 1] = 0;
+            char *slash = strrchr(dir, '/');
+            if (slash) slash[1] = 0;
+        } else snprintf(dir + strlen(dir), URL - strlen(dir), "%s/", names[chosen]);
+    }
+}
+
+#define UPLOAD_MAX (8 * 1024 * 1024)
+
+/* the multipart body a form with files needs */
+static int multipart(int form, int button) {
+    char *m = malloc(UPLOAD_MAX + 65536);
+    int n = 0, max = UPLOAD_MAX + 65536;
+    if (!m) { status("Not enough memory"); return 0; }
+    for (int f = 0; f < nfields; f++) {
+        int type = fields[f].type;
+        if (fields[f].form != form || !fields[f].name[0]) continue;
+        if ((type == F_CHECK || type == F_RADIO) && !fields[f].on) continue;
+        if (type == F_SUBMIT && f != button) continue;
+        if (n > max - 2048) break;
+        n += snprintf(m + n, max - n, "--ps2form7d81\r\nContent-Disposition: form-data; name=\"%s\"", fields[f].name);
+        if (type != F_FILE) {
+            n += snprintf(m + n, max - n, "\r\n\r\n%s\r\n", fields[f].value);
+            continue;
+        }
+        const char *path = fields[f].value, *base = strrchr(path, '/');
+        n += snprintf(m + n, max - n, "; filename=\"%s\"\r\nContent-Type: application/octet-stream\r\n\r\n",
+                      base ? base + 1 : "");
+        if (path[0]) {
+            FILE *in = fopen(path, "rb");
+            if (!in) { free(m); status("Cannot open that file"); return 0; }
+            n += fread(m + n, 1, max - 1024 - n, in);
+            int whole = fgetc(in) == EOF;
+            fclose(in);
+            if (!whole) { free(m); status("File too big to send (limit 8 MB)"); return 0; }
+        }
+        n += snprintf(m + n, max - n, "\r\n");
+    }
+    n += snprintf(m + n, max - n, "--ps2form7d81--\r\n");
+    free(postraw);
+    postraw = m;
+    postrawlen = n;
+    return 1;
+}
+
 /* sends the form; button is the one pressed, or -1 for Enter */
 static void submit(int form, int button) {
     static char data[4096], to[URL];
@@ -2164,7 +2354,10 @@ static void submit(int form, int button) {
         encode(data, sizeof(data), fields[f].value);
     }
     snprintf(to, URL, "%s", forms[form].action);
-    if (forms[form].post) strcpy(postbody, data);
+    if (forms[form].post && forms[form].multi) {
+        if (!multipart(form, button)) return;
+        snprintf(from, URL, "%s", cur);
+    } else if (forms[form].post) strcpy(postbody, data);
     else {
         to[strcspn(to, "?")] = 0;
         snprintf(to + strlen(to), URL - strlen(to), "?%s", data);
@@ -2280,6 +2473,16 @@ static void click(void) {
         int f = atoi(links[link - 1] + 4), type = fields[f].type;
         if (type == F_SUBMIT) submit(fields[f].form, f);
         else if (type == F_CHECK) fields[f].on = !fields[f].on;
+        else if (type == F_SELECT) {
+            if (fields[f].nopt) {
+                fields[f].sel = (fields[f].sel + 1) % fields[f].nopt;
+                const char *v = option(f, fields[f].sel);
+                snprintf(fields[f].value, sizeof(fields[f].value), "%s", v + strlen(v) + 1);
+            } else status("This list is filled by JavaScript");
+        } else if (type == F_FILE) {
+            char path[URL];
+            if (pick_file(path, URL)) snprintf(fields[f].value, sizeof(fields[f].value), "%s", path);
+        }
         else if (type == F_RADIO) {
             for (int i = 0; i < nfields; i++)
                 if (fields[i].type == F_RADIO && fields[i].form == fields[f].form && !strcmp(fields[i].name, fields[f].name))
@@ -2481,7 +2684,7 @@ int main(void) {
     wolfSSL_CTX_set_verify(ctx, WOLFSSL_VERIFY_NONE, 0);
     wolfSSL_CTX_SetIORecv(ctx, net_recv);
     wolfSSL_CTX_SetIOSend(ctx, net_send);
-    static char home[] = "<h1>PS2 Browser - version 21 (HTML 4.01 + CSS)</h1><p>Type words to search, or an address, then press Enter.</p>"
+    static char home[] = "<h1>PS2 Browser - version 24 (HTML 4.01 + CSS)</h1><p>Type words to search, or an address, then press Enter.</p>"
         "<ul><li>Arrows: move pointer<li>F1: click<li>F2: download<li>F3 or START: settings<li>F4: new address<li>F5: back<li>F6: downloads<li>F9: stop loading<li>F10: reload<li>F11: USB files<li>Hold Page Up/Down: scroll</ul>"
         "<script>document.write('<p>JavaScript engine: Duktape active!</p>');</script>";
     render(home);

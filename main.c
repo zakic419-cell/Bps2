@@ -393,6 +393,24 @@ static void set_indent(int d) {
 
 static WOLFSSL_CTX *ctx;
 
+/* remember each site's address and TLS session, so later requests skip the slow work */
+#define HOSTS 16
+static struct { char name[256]; struct in_addr ip; WOLFSSL_SESSION *tls; } hosts[HOSTS];
+
+static int find_host(const char *name) {
+    static int next;
+    for (int i = 0; i < HOSTS; i++)
+        if (!strcmp(hosts[i].name, name)) return i;
+    struct hostent *he = gethostbyname(name);
+    if (!he) return -1;
+    int i = next;
+    next = (next + 1) % HOSTS;
+    snprintf(hosts[i].name, sizeof(hosts[i].name), "%s", name);
+    memcpy(&hosts[i].ip, he->h_addr_list[0], 4);
+    hosts[i].tls = NULL;
+    return i;
+}
+
 static int net_recv(WOLFSSL *ssl, char *buf, int sz, void *c) {
     int n = recv(*(int *)c, buf, sz, 0);
     (void)ssl;
@@ -1505,17 +1523,18 @@ static char *fetch(void) {
         char *c = strchr(host, ':');
         if (c) { *c = 0; port = atoi(c + 1); }
         status("Loading %.50s... (F9 stop)", cur);
-        struct hostent *he = gethostbyname(host);
-        if (!he) { status("Cannot find that site"); return NULL; }
+        int h = find_host(host);
+        if (h < 0) { status("Cannot find that site"); return NULL; }
         if (check_stop()) return NULL;
         struct sockaddr_in a;
         memset(&a, 0, sizeof(a));
         a.sin_family = AF_INET;
         a.sin_port = htons(port);
-        memcpy(&a.sin_addr, he->h_addr_list[0], 4);
+        memcpy(&a.sin_addr, &hosts[h].ip, 4);
         s = socket(AF_INET, SOCK_STREAM, 0);
         if (s < 0 || connect(s, (struct sockaddr *)&a, sizeof(a)) < 0) {
             status("Connection failed");
+            hosts[h].name[0] = 0;   /* look the address up again next time */
             if (s >= 0) disconnect(s);
             return NULL;
         }
@@ -1541,7 +1560,9 @@ static char *fetch(void) {
 #endif
             wolfSSL_SetIOReadCtx(ssl, &s);
             wolfSSL_SetIOWriteCtx(ssl, &s);
+            if (hosts[h].tls) wolfSSL_set_session(ssl, hosts[h].tls);
             if (wolfSSL_connect(ssl) != WOLFSSL_SUCCESS) {
+                hosts[h].tls = NULL;
                 status("Secure connection error %d", wolfSSL_get_error(ssl, 0));
                 wolfSSL_free(ssl);
                 disconnect(s);
@@ -1551,6 +1572,7 @@ static char *fetch(void) {
             for (int at = 0, w; at < rawlen && !check_stop(); at += w)
                 if ((w = wolfSSL_write(ssl, raw + at, rawlen - at > 8192 ? 8192 : rawlen - at)) <= 0) break;
             while (len < PAGE_MAX && !check_stop() && (n = wolfSSL_read(ssl, page + len, PAGE_MAX - len)) > 0) len += n;
+            hosts[h].tls = wolfSSL_get_session(ssl);
             wolfSSL_free(ssl);
         } else {
             send(s, req, n, 0);

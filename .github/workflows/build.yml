@@ -21,7 +21,7 @@ jobs:
       - name: Rebuild wolfSSL (fix error -140)
         run: |
           apk add cmake
-          git clone --depth 1 --branch v5.9.4-stable https://github.com/wolfSSL/wolfssl.git wolfssl-src
+          git clone --depth 1 --branch v5.8.2-stable https://github.com/wolfSSL/wolfssl.git wolfssl-src
           export CFLAGS='-DWOLFSSL_GETRANDOM -DNO_WRITEV -DXINET_PTON\(...\)=0 -DWOLFSSL_NO_ASN_STRICT -DIGNORE_NAME_CONSTRAINTS'
           cmake -S wolfssl-src -B wolfssl-build -DCMAKE_TOOLCHAIN_FILE=$PS2SDK/ps2dev.cmake -DCMAKE_INSTALL_PREFIX=$PS2SDK/ports -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DWOLFSSL_CRYPT_TESTS=OFF -DWOLFSSL_EXAMPLES=OFF -DWOLFSSL_CURL=ON -DWARNING_C_FLAGS=-w
           cmake --build wolfssl-build -j4

@@ -19,6 +19,10 @@
 #include <gs_psm.h>   /* GS_PSM_32 */
 #include <libpad.h>
 #include <stdarg.h>
+#include <time.h>
+#include <dirent.h>
+#include <fileXio_rpc.h>
+#include <sys/stat.h>
 #include "font8x8_basic.h"
 #include "duktape.h"
 #include <audsrv.h>
@@ -60,7 +64,8 @@ IRX(dev9_irx) IRX(netman_irx) IRX(smap_irx) IRX(usbd_irx) IRX(kbd_irx) IRX(audsr
 #define URL 512
 static char page[PAGE_MAX + 1], links[LINKS][URL], cur[URL], hist[16][URL];
 static int nlinks, nhist;
-static int opt_js = 1, opt_img = 1, opt_cookie = 1;   /* settings (F3 or START) */
+static int opt_js = 1, opt_img = 1, opt_cookie = 1, opt_css = 1;
+static int keep_css, pagebg = 0xFFFFFF;   /* settings (F3 or START) */
 static int internal;   /* set only while drawing our own settings page */
 static int blen;
 static int stop_loading = 0;
@@ -101,7 +106,7 @@ static char *findi(char *s, const char *find) {
 #define BOLDC 0x000000
 #define HEADC 0x202020
 
-typedef struct { short x, link, img, scale; int y, text; u32 color; } Item;
+typedef struct { short x, link, img, scale; int y, text; u32 color; char style; } Item;  /* 1 underline, 2 strike */
 static Item items[ITEMS];
 static char text[TEXT];
 static int nitems, ntext, scroll, px = 320, py = 224, editing;
@@ -111,7 +116,14 @@ static u32 fb[W * H];
 static u32 **thumbs = NULL;
 static int thumbs_cap = 0;
 
+/* moving GIFs: every frame is kept, already scaled to screen size */
+#define ANIMS 16
+static struct { int img, n, cur, *delay; u32 *px; clock_t next; } anims[ANIMS];
+static int nanims;
+
 static void clear_media(void) {
+    for (int i = 0; i < nanims; i++) { free(anims[i].px); free(anims[i].delay); }
+    nanims = 0;
     if (thumbs) {
         for (int i = 0; i < thumbs_cap; i++) {
             if (thumbs[i]) free(thumbs[i]);
@@ -189,8 +201,12 @@ static void draw(int x, int y, const char *s, u32 c, int sc, int clip0, int clip
         }
 }
 
+static int luma(u32 c) {   /* colours are stored as BGR */
+    return ((c & 255) * 3 + (c >> 8 & 255) * 6 + (c >> 16 & 255)) / 10;
+}
+
 static void paint(void) {
-    rect(0, 0, W, H, WHITE);
+    rect(0, 0, W, H, pagebg);
     for (int n = 0; n < nitems; n++) {
         Item *it = &items[n];
         int y = TOP + it->y - scroll;
@@ -225,8 +241,13 @@ static void paint(void) {
             draw(24 + it->x, y, s, button ? WHITE : s == typing ? BLACK : 0x606060, 1, TOP, BOT);
             continue;
         }
-        draw(24 + it->x, y, s, it->color, it->scale, TOP, BOT);
-        if (it->link && y + 11 >= TOP && y + 11 < BOT) rect(24 + it->x, y + 11, 8 * strlen(s), 1, it->color);
+        u32 ink = it->color;   /* never draw text the same shade as the page */
+        if (abs(luma(ink) - luma(pagebg)) < 60) ink = luma(pagebg) > 128 ? BLACK : WHITE;
+        draw(24 + it->x, y, s, ink, it->scale, TOP, BOT);
+        int sw = 8 * it->scale * strlen(s);
+        if ((it->style & 1) && y + 11 >= TOP && y + 11 < BOT) rect(24 + it->x, y + 11, sw, 1, ink);
+        if ((it->style & 2) && y + 5 >= TOP && y + 5 < BOT) rect(24 + it->x, y + 5, sw, 1, ink);
+        if (it->link && !(it->style & 4) && y + 11 >= TOP && y + 11 < BOT) rect(24 + it->x, y + 11, sw, 1, ink);
     }
     /* toolbar */
     rect(0, 0, W, TOP - 4, GREY);
@@ -303,16 +324,25 @@ static Item *add(void) {
     return it;
 }
 
-static int center, linestart;
+static int center, palign, linestart, indent, style;  /* align: 1 centre, 2 right */
 
 static void newline(void) {
     if (linestart > nitems) linestart = 0;
-    if (center && col && col < WIDTH)
-        for (int i = linestart; i < nitems; i++) items[i].x += (WIDTH - col) / 2;
+    int al = palign ? palign : center;
+    if (al && col > indent && col < WIDTH)
+        for (int i = linestart; i < nitems; i++) items[i].x += al == 2 ? WIDTH - col : (WIDTH - col) / 2;
     linestart = nitems;
     docy += lineh;
     lineh = 14;
-    col = 0;
+    col = indent;
+}
+
+static void set_indent(int d) {
+    int empty = col <= indent;
+    indent += d;
+    if (indent < 0) indent = 0;
+    if (indent > 320) indent = 320;
+    if (empty) col = indent;
 }
 
 static WOLFSSL_CTX *ctx;
@@ -331,6 +361,12 @@ static int net_send(WOLFSSL *ssl, char *buf, int sz, void *c) {
 
 static void join(const char *h, char *out) {
     char host[URL], *p;
+    if (!strncmp(h, "mass:", 5)) { snprintf(out, URL, "%s", h); return; }
+    if (!strncmp(cur, "mass:", 5) && !strstr(h, "://")) {
+        const char *slash = strrchr(cur, '/');
+        snprintf(out, URL, "%.*s%.250s", slash ? (int)(slash + 1 - cur) : 0, cur, h);
+        return;
+    }
     if (!strncmp(h, "http://", 7) || !strncmp(h, "https://", 8)) { snprintf(out, URL, "%s", h); return; }
     if (!strncmp(h, "//", 2)) { snprintf(out, URL, "%.*s%s", (int)strcspn(cur, "/"), cur, h); return; }
     if (h[0] == '?' || !h[0]) { snprintf(out, URL, "%.*s%.300s", (int)strcspn(cur, "?"), cur, h); return; }
@@ -368,27 +404,30 @@ static void tidy(char *u) {
 
 static void resolve(const char *h, char *out) {
     join(h, out);
-    tidy(out);
+    if (strncmp(out, "mass:", 5)) tidy(out);
 }
 
 /* ---- HTML ---- */
 
 static int gap, blank, color = BLACK;
+static int ccolor = -1, acolor = -1, csize;   /* set by CSS */
 
 /* put text on the line; gap means there was white space before it */
 static char formact[URL];   /* where the current <form> sends */
 
 static void word(const char *w) {
-    int n = strlen(w), sc = color == HEADC ? 2 : 1, sp;
+    int n = strlen(w), sc = csize ? csize : color == HEADC ? 2 : 1, sp;
     if (!n) return;
-    sp = gap && col ? 8 * sc : 0;
-    if (col && col + 8 * sc * n + sp > WIDTH) { newline(); sp = 0; }
+    sp = gap && col > indent ? 8 * sc : 0;
+    if (col > indent && col + 8 * sc * n + sp > WIDTH) { newline(); sp = 0; }
     col += sp;
     Item *it = ntext + n + 1 <= TEXT ? add() : NULL;
     if (it) {
         it->text = ntext;
-        it->color = color;
+        int over = color == LINKC ? acolor : ccolor;
+        it->color = over >= 0 ? (u32)over : (u32)color;
         it->scale = sc;
+        it->style = style;
         it->link = color == LINKC ? nlinks : 0;
         memcpy(text + ntext, w, n + 1);
         ntext += n + 1;
@@ -400,7 +439,7 @@ static void word(const char *w) {
 
 /* end the line, and with space set also leave one empty line */
 static void endline(int space) {
-    if (col) newline();
+    if (col > indent) newline();
     if (space && !blank) { newline(); blank = 1; }
     gap = 0;
 }
@@ -623,7 +662,8 @@ static unsigned decode(const char **s) {
         {"amp", '&'}, {"lt", '<'}, {"gt", '>'}, {"quot", '"'}, {"apos", '\''}, {"nbsp", ' '},
         {"ndash", 0x2013}, {"mdash", 0x2014}, {"lsquo", 0x2018}, {"rsquo", 0x2019},
         {"ldquo", 0x201C}, {"rdquo", 0x201D}, {"hellip", 0x2026}, {"bull", 0x2022},
-        {"middot", 0xB7}, {"copy", 0xA9}, {"reg", 0xAE}, {"times", 0xD7}
+        {"euro", 0x20AC}, {"trade", 0x2122}, {"larr", 0x2190}, {"rarr", 0x2192},
+        {"lsaquo", 0x2039}, {"rsaquo", 0x203A}, {"minus", 0x2212}
     };
     const unsigned char *p = (const unsigned char *)*s;
     unsigned cp = *p++;
@@ -634,6 +674,18 @@ static unsigned decode(const char **s) {
             char *end;
             unsigned long v = strtoul(q + 1 + hex, &end, hex ? 16 : 10);
             if (end != q + 1 + hex) { *s = end + (*end == ';'); return v; }
+        }
+        /* HTML 4.01 Latin-1 names, in order from code 160 */
+        static const char *const lat[96] = {
+            "nbsp","iexcl","cent","pound","curren","yen","brvbar","sect","uml","copy","ordf","laquo","not","shy","reg","macr",
+            "deg","plusmn","sup2","sup3","acute","micro","para","middot","cedil","sup1","ordm","raquo","frac14","frac12","frac34","iquest",
+            "Agrave","Aacute","Acirc","Atilde","Auml","Aring","AElig","Ccedil","Egrave","Eacute","Ecirc","Euml","Igrave","Iacute","Icirc","Iuml",
+            "ETH","Ntilde","Ograve","Oacute","Ocirc","Otilde","Ouml","times","Oslash","Ugrave","Uacute","Ucirc","Uuml","Yacute","THORN","szlig",
+            "agrave","aacute","acirc","atilde","auml","aring","aelig","ccedil","egrave","eacute","ecirc","euml","igrave","iacute","icirc","iuml",
+            "eth","ntilde","ograve","oacute","ocirc","otilde","ouml","divide","oslash","ugrave","uacute","ucirc","uuml","yacute","thorn","yuml"};
+        for (unsigned i = 1; i < 96; i++) {
+            size_t n = strlen(lat[i]);
+            if (!strncmp(q, lat[i], n) && q[n] == ';') { *s = q + n + 1; return 160 + i; }
         }
         for (unsigned i = 0; i < sizeof(ent) / sizeof(ent[0]); i++) {
             size_t n = strlen(ent[i].name);
@@ -664,6 +716,20 @@ static const char *ascii(unsigned cp) {
     if (cp == 0x20AC) return "EUR";
     if (cp == 0xA3) return "GBP";
     if (cp == 0xD7) return "x";
+    if (cp == 160) return " ";
+    if (cp == 0xAB) return "<<";
+    if (cp == 0xBB) return ">>";
+    if (cp == 0xB0) return "deg";
+    if (cp == 0xB1) return "+/-";
+    if (cp == 0xBC) return "1/4";
+    if (cp == 0xBD) return "1/2";
+    if (cp == 0xBE) return "3/4";
+    if (cp == 0x2122) return "(TM)";
+    if (cp == 0x2190) return "<-";
+    if (cp == 0x2192) return "->";
+    if (cp == 0x2039) return "<";
+    if (cp == 0x203A) return ">";
+    if (cp == 0x2212) return "-";
     one[0] = cp >= 0xC0 && cp <= 0xFF ? latin[cp - 0xC0] : cp >= 32 && cp < 127 ? cp : 0;
     return one;
 }
@@ -717,13 +783,223 @@ static u32 html_color(const char *v) {
     return b << 16 | g << 8 | r;
 }
 
+/* adds field=value to what the current form sends */
+static void add_param(const char *field, const char *hv, int formfirst) {
+    int len = strlen(formact);
+    if (len + strlen(field) + 3 >= URL) return;
+    len += snprintf(formact + len, URL - len, "%c%s=", strpbrk(formact, "?\t") ? '&' : '?', field);
+    for (const char *q = hv; *q && len < URL - 4; q++) {
+        if (isalnum((unsigned char)*q)) formact[len++] = *q, formact[len] = 0;
+        else len += snprintf(formact + len, URL - len, "%%%02X", (unsigned char)*q);
+    }
+    for (int k = formfirst; k < nlinks; k++) {
+        char *tail = strrchr(links[k], '&'), keep[80];
+        if (!tail) tail = strrchr(links[k], '?');
+        if (strncmp(links[k], "form:", 5) || !tail) continue;
+        snprintf(keep, sizeof(keep), "%s", tail + 1);
+        snprintf(links[k], URL, "form:%.400s%c%s", formact, strpbrk(formact, "?\t") ? '&' : '?', keep);
+    }
+}
+
+/* a link on its own line: frames and automatic redirects */
+static void linkline(const char *label, const char *href) {
+    if (nlinks >= LINKS || !href[0]) return;
+    endline(0);
+    resolve(href, links[nlinks++]);
+    color = LINKC;
+    word(label);
+    color = BLACK;
+    endline(0);
+}
+
+/* ---- CSS: tag, .class, #id and tag.class selectors ---- */
+#define RULES 800
+typedef struct { int color, bg, align, deco, size, disp; } Css;   /* -1 = not set */
+typedef struct { char tag[12], cls[32], id[32]; Css c; } Rule;
+static Rule rules[RULES];
+static int nrules;
+
+static const Css NOCSS = {-1, -1, -1, -1, -1, -1};
+
+/* "#abc", "#aabbcc", "rgb(1,2,3)" or a name, as BGR; -1 if unknown */
+static int css_rgb(const char *v) {
+    static const char *names[] = {"black", "white", "red", "green", "blue", "navy", "maroon", "purple",
+                                  "teal", "gray", "grey", "silver", "yellow", "orange", "lime", "aqua"};
+    static const int rgb[] = {0, 0xFFFFFF, 0xFF0000, 0x008000, 0x0000FF, 0x000080, 0x800000, 0x800080,
+                              0x008080, 0x808080, 0x808080, 0xC0C0C0, 0xFFFF00, 0xFFA500, 0x00FF00, 0x00FFFF};
+    int r = -1, g = 0, b = 0, c = -1;
+    if (v[0] == '#') {
+        int n = strspn(v + 1, "0123456789abcdefABCDEF");
+        unsigned x = strtoul(v + 1, NULL, 16);
+        if (n == 6) c = x;
+        else if (n == 3) c = (x >> 8 & 15) * 0x110000 + (x >> 4 & 15) * 0x1100 + (x & 15) * 0x11;
+    } else if (!strncasecmp(v, "rgb", 3)) {
+        const char *p = strchr(v, '(');
+        if (p && sscanf(p + 1, "%d%*[ ,]%d%*[ ,]%d", &r, &g, &b) == 3) c = (r & 255) << 16 | (g & 255) << 8 | (b & 255);
+    } else
+        for (int i = 0; i < 16; i++)
+            if (!strncasecmp(v, names[i], strlen(names[i])) && !isalpha((unsigned char)v[strlen(names[i])])) c = rgb[i];
+    return c < 0 ? -1 : (c & 255) << 16 | (c & 0xFF00) | c >> 16;
+}
+
+/* "name: value; name: value" */
+static void css_decls(const char *p, const char *end, Css *c) {
+    while (p < end) {
+        const char *semi = p;
+        while (semi < end && *semi != ';') semi++;
+        char d[128], *v;
+        snprintf(d, sizeof(d), "%.*s", (int)(semi - p), p);
+        p = semi + 1;
+        if (!(v = strchr(d, ':'))) continue;
+        *v++ = 0;
+        while (isspace((unsigned char)*v)) v++;
+        char *k = d;
+        while (isspace((unsigned char)*k)) k++;
+        for (int n = strlen(k); n && isspace((unsigned char)k[n - 1]); ) k[--n] = 0;
+        if (!strcasecmp(k, "color")) c->color = css_rgb(v);
+        else if (!strcasecmp(k, "background") || !strcasecmp(k, "background-color")) c->bg = css_rgb(v);
+        else if (!strcasecmp(k, "text-align"))
+            c->align = !strncasecmp(v, "center", 6) ? 1 : !strncasecmp(v, "right", 5) ? 2 : 0;
+        else if (!strncasecmp(k, "text-decoration", 15))
+            c->deco = findi(v, "underline") ? 1 : findi(v, "line-through") ? 2 : findi(v, "none") ? 4 : -1;
+        else if (!strcasecmp(k, "display")) c->disp = !strncasecmp(v, "none", 4);
+        else if (!strcasecmp(k, "font-size")) {
+            double x = atof(v);
+            int big = findi(v, "large") || (findi(v, "px") && x >= 20) || (findi(v, "pt") && x >= 15) ||
+                      (findi(v, "em") && x >= 1.4) || (strchr(v, '%') && x >= 140);
+            c->size = big ? 2 : 1;
+        }
+    }
+}
+
+static void css_merge(Css *to, const Css *from) {
+    if (from->color >= 0) to->color = from->color;
+    if (from->bg >= 0) to->bg = from->bg;
+    if (from->align >= 0) to->align = from->align;
+    if (from->deco >= 0) to->deco = from->deco;
+    if (from->size >= 0) to->size = from->size;
+    if (from->disp >= 0) to->disp = from->disp;
+}
+
+/* one selector; anything more complex is ignored rather than guessed */
+static void css_rule(const char *p, int len, const Css *c) {
+    while (len && isspace((unsigned char)*p)) p++, len--;
+    while (len && isspace((unsigned char)p[len - 1])) len--;
+    if (!len || nrules == RULES) return;
+    Rule r;
+    memset(&r, 0, sizeof(r));
+    r.c = *c;
+    char *out = r.tag;
+    int n = 0, max = sizeof(r.tag);
+    for (int i = 0; i < len; i++) {
+        if (p[i] == '.' && !r.cls[0]) { out = r.cls; n = 0; max = sizeof(r.cls); }
+        else if (p[i] == '#' && !r.id[0]) { out = r.id; n = 0; max = sizeof(r.id); }
+        else if ((isalnum((unsigned char)p[i]) || p[i] == '-' || p[i] == '_') && n < max - 1) out[n++] = p[i];
+        else return;
+    }
+    rules[nrules++] = r;
+}
+
+static void css_parse(const char *p, const char *end) {
+    while (p < end) {
+        while (p < end && (isspace((unsigned char)*p) || *p == '}')) p++;
+        if (end - p > 4 && !strncmp(p, "<!--", 4)) { p += 4; continue; }
+        if (end - p > 1 && p[0] == '/' && p[1] == '*') {
+            for (p += 2; p < end - 1 && !(p[0] == '*' && p[1] == '/'); p++);
+            p += 2;
+            continue;
+        }
+        const char *open = p;
+        while (open < end && *open != '{' && !(*p == '@' && *open == ';')) open++;
+        if (open >= end) return;
+        if (*open == ';') { p = open + 1; continue; }   /* @import, @charset */
+        const char *close = open + 1;
+        for (int depth = 1; close < end; close++) {
+            if (*close == '{') depth++;
+            else if (*close == '}' && !--depth) break;
+        }
+        if (*p != '@') {   /* @media, @font-face and friends are skipped */
+            Css c = NOCSS;
+            css_decls(open + 1, close, &c);
+            for (const char *a = p; a < open; ) {
+                const char *b = a;
+                while (b < open && *b != ',') b++;
+                css_rule(a, b - a, &c);
+                a = b + 1;
+            }
+        }
+        p = close + 1;
+    }
+}
+
+static int has_word(const char *list, const char *w) {
+    int n = strlen(w);
+    for (const char *p = list; (p = strstr(p, w)); p += n)
+        if ((p == list || isspace((unsigned char)p[-1])) && (!p[n] || isspace((unsigned char)p[n]))) return 1;
+    return 0;
+}
+
+static int attr(const char *t, const char *name, char *out, int max);
+
+/* what the style sheets say about this tag */
+static Css css_for(const char *name, const char *tag) {
+    Css c = NOCSS;
+    if (!opt_css || internal) return c;
+    char cls[256] = "", id[64] = "", st[400] = "";
+    attr(tag, "class", cls, sizeof(cls));
+    attr(tag, "id", id, sizeof(id));
+    for (int level = 0; level < 3; level++)   /* tag, then class, then id */
+        for (int i = 0; i < nrules; i++) {
+            Rule *r = &rules[i];
+            if ((r->id[0] ? 2 : r->cls[0] ? 1 : 0) != level) continue;
+            if (r->tag[0] && strcasecmp(r->tag, name)) continue;
+            if (r->cls[0] && !has_word(cls, r->cls)) continue;
+            if (r->id[0] && strcmp(r->id, id)) continue;
+            css_merge(&c, &r->c);
+        }
+    if (attr(tag, "style", st, sizeof(st))) css_decls(st, st + strlen(st), &c);
+    return c;
+}
+
+/* the matching </name>, or NULL */
+static char *closing(char *s, const char *name) {
+    int depth = 1, n = strlen(name);
+    for (; (s = strchr(s, '<')); s++) {
+        int end = s[1] == '/';
+        if (strncasecmp(s + 1 + end, name, n) || isalnum((unsigned char)s[1 + end + n])) continue;
+        depth += end ? -1 : 1;
+        if (!depth) return s;
+    }
+    return NULL;
+}
+
+/* styled elements that are still open */
+static struct { char name[12]; int nest, color, acolor, size, align, style; } stk[32];
+static int nstk;
+
+static void css_pop(void) {
+    nstk--;
+    ccolor = stk[nstk].color;
+    acolor = stk[nstk].acolor;
+    csize = stk[nstk].size;
+    palign = stk[nstk].align;
+    style = stk[nstk].style;
+}
+
 static void render(char *s) {
     u32 fontc = 0;
-    center = linestart = 0;
+    center = palign = linestart = indent = style = 0;
+    int dd = 0;
+    char base[URL] = "";
     char w[72], tag[1024], name[12], val[URL], abs_url[URL];
     int formfirst = 0, n = 0, pre = 0, link = 0, bold = 0, head = 0, depth = 0, cell = 0;
     int list[8] = {0};   /* 0 = bullets, else next number */
     clear_media();
+    if (!keep_css) nrules = 0;
+    keep_css = 0;
+    nstk = csize = 0;
+    ccolor = acolor = -1;
+    pagebg = 0xFFFFFF;
     formact[0] = formq[0] = 0;
     nlinks = col = gap = 0;
     nitems = ntext = docy = 0;
@@ -767,12 +1043,15 @@ static void render(char *s) {
                     *e = saved;
                 }
                 s = e;
-            } else if (!close && in(name, " style svg template iframe ")) {
+            } else if (!close && in(name, " style svg template ")) {
                 if (t && tag[t - 1] == '/') continue;
                 char end[16];
                 snprintf(end, sizeof(end), "</%s", name);
                 char *e = findi(s, end);
                 if (!e) break;
+                char media[40] = "";
+                attr(tag, "media", media, sizeof(media));
+                if (opt_css && !internal && !strcmp(name, "style") && !findi(media, "print")) css_parse(s, e);
                 s = e;
             } else if (!close && !strcmp(name, "title")) {
                 char *e = findi(s, "</title");
@@ -780,15 +1059,109 @@ static void render(char *s) {
             } else if (name[0] == 'h' && name[1] >= '1' && name[1] <= '6' && !name[2]) {
                 endline(1);
                 head = !close;
+                char al[8] = "";
+                if (!close) attr(tag, "align", al, sizeof(al));
+                palign = !strcasecmp(al, "center") ? 1 : !strcasecmp(al, "right") ? 2 : 0;
             } else if (!strcmp(name, "a")) {
                 link = 0;
                 if (!close && nlinks < LINKS && attr(tag, "href", val, URL) && val[0] != '#'
                     && strncasecmp(val, "javascript:", 11) && strncasecmp(val, "mailto:", 7)) {
                     val[strcspn(val, "#")] = 0;
-                    if (internal && !strncmp(val, "set:", 4)) snprintf(links[nlinks++], URL, "%s", val);
-                    else resolve(val, links[nlinks++]);
+                    if (internal && (!strncmp(val, "set:", 4) || !strncmp(val, "usb:", 4))) snprintf(links[nlinks++], URL, "%s", val);
+                    else if (base[0] && !strstr(val, "://")) {
+                        static char keep[URL];
+                        strcpy(keep, cur); strcpy(cur, base);
+                        resolve(val, links[nlinks++]);
+                        strcpy(cur, keep);
+                    } else resolve(val, links[nlinks++]);
                     link = 1;
                 }
+            } else if (!strcmp(name, "base")) {
+                if (attr(tag, "href", val, URL)) resolve(val, base);
+            } else if (!close && (!strcmp(name, "frame") || !strcmp(name, "iframe"))) {
+                char label[60] = "page";
+                attr(tag, "name", label, sizeof(label) - 10);
+                char line[70];
+                snprintf(line, sizeof(line), "[Frame: %s]", label);
+                if (attr(tag, "src", val, URL) && strncmp(val, "about:", 6)) linkline(line, val);
+                if (name[0] == 'i' && !(t && tag[t - 1] == '/')) {
+                    char *e = findi(s, "</iframe");
+                    if (e) s = e;
+                }
+            } else if (!close && !strcmp(name, "meta")) {
+                char eq[16] = "";
+                attr(tag, "http-equiv", eq, sizeof(eq));
+                if (!strcasecmp(eq, "refresh") && attr(tag, "content", val, URL)) {
+                    char *u = findi(val, "url=");
+                    if (u) {
+                        u += 4;
+                        if (*u == '\'' || *u == '"') u++;
+                        u[strcspn(u, "'\"")] = 0;
+                        linkline("[This page redirects: click here]", u);
+                    }
+                }
+            } else if (!close && !strcmp(name, "area")) {
+                char label[64] = "[map link]";
+                attr(tag, "alt", label, sizeof(label));
+                if (attr(tag, "href", val, URL)) linkline(label, val);
+            } else if (!close && !strcmp(name, "select")) {
+                char field[64] = "", first[64] = "", fval[128] = "";
+                attr(tag, "name", field, sizeof(field));
+                char *e = findi(s, "</select");
+                if (!e) break;
+                char saved = *e;
+                *e = 0;
+                for (char *o = s; (o = findi(o, "<option")); o += 7) {
+                    char *gt = strchr(o, '>');
+                    if (!gt) break;
+                    char ot[256], d[2];
+                    snprintf(ot, sizeof(ot), "%.*s", (int)(gt - o - 1), o + 1);
+                    int sel = attr(ot, "selected", d, sizeof(d));
+                    if (first[0] && !sel) continue;
+                    int k = 0;
+                    for (const char *q = gt + 1; *q && *q != '<' && k < 40; ) {
+                        unsigned c = decode(&q);
+                        for (const char *r = ascii(c < 32 ? ' ' : c); *r && k < 40; r++) first[k++] = *r;
+                    }
+                    while (k && first[k - 1] == ' ') k--;
+                    first[k] = 0;
+                    if (!attr(ot, "value", fval, sizeof(fval))) snprintf(fval, sizeof(fval), "%s", first);
+                    if (sel) break;
+                }
+                *e = saved;
+                s = e;
+                if (formact[0] && field[0]) add_param(field, fval, formfirst);
+                char box[70];
+                snprintf(box, sizeof(box), "[%s v]", first);
+                word(box);
+                gap = 1;
+            } else if (!close && !strcmp(name, "textarea")) {
+                char *e = findi(s, "</textarea");
+                if (!e) break;
+                s = e;
+                word("[text area]");
+            } else if (!strcmp(name, "q")) {
+                word("\"");
+            } else if (in(name, " u ins ")) {
+                style = close ? style & ~1 : style | 1;
+            } else if (in(name, " s strike del ")) {
+                style = close ? style & ~2 : style | 2;
+            } else if (!strcmp(name, "sup")) {
+                if (!close) word("^");
+            } else if (!strcmp(name, "blockquote")) {
+                endline(1);
+                set_indent(close ? -32 : 32);
+            } else if (!strcmp(name, "dl")) {
+                endline(1);
+                if (close && dd) { set_indent(-32); dd = 0; }
+            } else if (!strcmp(name, "dt")) {
+                endline(0);
+                if (dd) { set_indent(-32); dd = 0; }
+                bold = !close;
+            } else if (!strcmp(name, "dd")) {
+                endline(0);
+                if (!close && !dd) { set_indent(32); dd = 1; }
+                else if (close && dd) { set_indent(-32); dd = 0; }
             } else if (!strcmp(name, "center")) {
                 endline(0);
                 center = !close;
@@ -813,19 +1186,15 @@ static void render(char *s) {
                 if (formact[0] && field[0] && (!strcasecmp(type, "hidden") || !strcasecmp(type, "submit"))) {
                     char hv[128] = "";
                     attr(tag, "value", hv, sizeof(hv));
-                    int len = strlen(formact);
-                    len += snprintf(formact + len, URL - len, "%c%s=", strpbrk(formact, "?\t") ? '&' : '?', field);
-                    for (const char *q = hv; *q && len < URL - 4; q++) {
-                        if (isalnum((unsigned char)*q)) formact[len++] = *q, formact[len] = 0;
-                        else len += snprintf(formact + len, URL - len, "%%%02X", (unsigned char)*q);
-                    }
-                    for (int k = formfirst; k < nlinks; k++) {
-                        char *tail = strrchr(links[k], '&'), keep[80];
-                        if (!tail) tail = strrchr(links[k], '?');
-                        if (strncmp(links[k], "form:", 5) || !tail) continue;
-                        snprintf(keep, sizeof(keep), "%s", tail + 1);
-                        snprintf(links[k], URL, "form:%.400s%c%s", formact, strpbrk(formact, "?\t") ? '&' : '?', keep);
-                    }
+                    add_param(field, hv, formfirst);
+                }
+                if (!strcasecmp(type, "checkbox") || !strcasecmp(type, "radio")) {
+                    char hv[128] = "on", d[2];
+                    int on = attr(tag, "checked", d, sizeof(d));
+                    attr(tag, "value", hv, sizeof(hv));
+                    if (on && formact[0] && field[0]) add_param(field, hv, formfirst);
+                    word((type[0] | 32) == 'c' ? (on ? "[x]" : "[_]") : (on ? "(o)" : "( )"));
+                    gap = 1;
                 }
                 if (formact[0] && field[0] && nlinks < LINKS &&
                     (!type[0] || !strcasecmp(type, "text") || !strcasecmp(type, "search"))) {
@@ -864,21 +1233,25 @@ static void render(char *s) {
             } else if (in(name, " b strong em i ")) {
                 bold = !close;
             } else if (!strcmp(name, "br")) {
-                if (col) newline();
+                if (col > indent) newline();
                 else if (!blank) { newline(); blank = 1; }
                 gap = 0;
             } else if (!strcmp(name, "hr")) {
                 endline(0);
                 word("----------------------------------------------------------------------------");
                 endline(0);
-            } else if (in(name, " ul ol ")) {
+            } else if (in(name, " ul ol menu dir ")) {
                 endline(!depth);
-                if (close) { if (depth) depth--; }
-                else if (depth < 7) list[++depth] = name[0] == 'o';
+                if (close) {
+                    if (depth) { depth--; if (depth < 7) set_indent(-16); }
+                } else if (depth < 7) {
+                    int start = attr(tag, "start", val, 8) ? atoi(val) : 1;
+                    list[++depth] = name[0] == 'o' ? (start > 0 ? start : 1) : 0;
+                    set_indent(16);
+                }
             } else if (!strcmp(name, "li")) {
                 if (!close) {
                     endline(0);
-                    for (int j = 1; j < depth; j++) col += 16;
                     char mark[12] = "*";
                     if (list[depth]) snprintf(mark, sizeof(mark), "%d.", list[depth]++);
                     gap = 0;
@@ -896,10 +1269,53 @@ static void render(char *s) {
             } else if (in(name, " td th ")) {
                 bold = !close && name[1] == 'h';
                 if (!close && cell++) { gap = 1; color = BLACK; word("|"); gap = 1; }
-            } else if (in(name, " p blockquote table form dl ")) {
+            } else if (in(name, " p table form fieldset ")) {
                 endline(1);
-            } else if (in(name, " div section article header footer nav main aside dt dd caption figure figcaption ")) {
+                if (name[0] == 'p') {
+                    char al[8] = "";
+                    if (!close) attr(tag, "align", al, sizeof(al));
+                    palign = !strcasecmp(al, "center") ? 1 : !strcasecmp(al, "right") ? 2 : 0;
+                }
+            } else if (in(name, " div section article header footer nav main aside caption figure figcaption legend address ")) {
                 endline(0);
+            }
+            int isvoid = in(name, " br hr img input meta link base area frame ") || (t && tag[t - 1] == '/');
+            if (close) {
+                if (nstk && !strcmp(stk[nstk - 1].name, name) && !--stk[nstk - 1].nest) css_pop();
+            } else {
+                /* <p>, <li> and cells often have no closing tag */
+                if (nstk && !strcmp(stk[nstk - 1].name, name)) {
+                    if (in(name, " p li tr td th dt dd ")) css_pop();
+                    else if (!isvoid) stk[nstk - 1].nest++;
+                }
+                Css c = css_for(name, tag);
+                int root = !strcmp(name, "body") || !strcmp(name, "html");
+                if (root && c.bg >= 0) pagebg = c.bg;
+                if (c.disp == 1 && !root) {
+                    char *e = isvoid ? NULL : closing(s, name);
+                    if (e) s = e;   /* hidden: jump to its closing tag */
+                    if (e) continue;
+                }
+                int any = c.color >= 0 || c.size >= 0 || c.align >= 0 || c.deco >= 0;
+                int nested = nstk && !strcmp(stk[nstk - 1].name, name) && !in(name, " p li tr td th dt dd ");
+                if (any && !isvoid && nstk < 32) {
+                    if (nested) stk[nstk - 1].nest--;
+                    strcpy(stk[nstk].name, name);
+                    stk[nstk].nest = 1;
+                    stk[nstk].color = ccolor;
+                    stk[nstk].acolor = acolor;
+                    stk[nstk].size = csize;
+                    stk[nstk].align = palign;
+                    stk[nstk].style = style;
+                    nstk++;
+                    if (c.color >= 0) {
+                        if (!strcmp(name, "a")) acolor = c.color;
+                        else ccolor = c.color;
+                    }
+                    if (c.size >= 0) csize = c.size;
+                    if (c.align >= 0) palign = c.align;
+                    if (c.deco >= 0) style = c.deco;
+                }
             }
             color = link ? LINKC : head ? HEADC : fontc ? fontc : bold ? BOLDC : BLACK;
             continue;
@@ -949,10 +1365,40 @@ static int dechunk(char *b, int n, int *done) {
 
 static int partial;   /* the last reply was cut off, even after retrying */
 
+static int has_ext(const char *u, const char *list) {
+    const char *dot = strrchr(u, '.');
+    char k[12];
+    if (!dot || strlen(dot + 1) > 8) return 0;
+    snprintf(k, sizeof(k), " %s ", dot + 1);
+    for (char *p = k; *p; p++) *p = tolower((unsigned char)*p);
+    return strstr(list, k) != NULL;
+}
+
+/* a file from the USB drive, read into the page buffer; text files become HTML */
+static char *local(void) {
+    FILE *f = fopen(cur, "rb");
+    if (!f) { status("Cannot open that file"); return NULL; }
+    int text = has_ext(cur, " txt log ini cfg c h "), len = 0, c;
+    if (text) {
+        len = snprintf(page, PAGE_MAX, "<pre>");
+        while (len < PAGE_MAX - 8 && (c = fgetc(f)) != EOF) {
+            if (c == '<') len += snprintf(page + len, 8, "&lt;");
+            else if (c == '&') len += snprintf(page + len, 8, "&amp;");
+            else if (c) page[len++] = c;
+        }
+    } else len = fread(page, 1, PAGE_MAX, f);
+    partial = !feof(f);
+    fclose(f);
+    page[len] = 0;
+    blen = len;
+    return page;
+}
+
 /* returns body, or NULL after printing why */
 static char *fetch(void) {
     int retries = 0;
     partial = 0;
+    if (!strncmp(cur, "mass:", 5)) return local();
     static char data[URL];   /* POST body, empty for an ordinary request */
     data[0] = 0;
     char *tab = strchr(cur, '\t');
@@ -1080,18 +1526,168 @@ static int network(void) {
     return 0;
 }
 
+/* counts the pictures inside a GIF without decoding them */
+static int gif_frames(const unsigned char *d, int len) {
+    int i = 13, n = 0;
+    if (len < 14) return 0;
+    if (d[10] & 0x80) i += 3 << ((d[10] & 7) + 1);
+    while (i < len) {
+        int tag = d[i++];
+        if (tag == 0x2C) {                      /* a picture */
+            if (i + 9 > len) break;
+            int f = d[i + 8];
+            i += 9;
+            if (f & 0x80) i += 3 << ((f & 7) + 1);
+            i++;
+            n++;
+        } else if (tag == 0x21) i++;            /* extension */
+        else break;
+        while (i < len && d[i]) i += d[i] + 1;  /* skip the data blocks */
+        i++;
+    }
+    return n;
+}
+
+/* RGBA to screen pixels; transparent parts show the white page */
+static void scale_rgba(u32 *dst, int tw, int th, const unsigned char *p, int w, int h) {
+    for (int j = 0; j < th; j++)
+        for (int k = 0; k < tw; k++) {
+            const unsigned char *s = p + ((j * h / th) * w + k * w / tw) * 4;
+            unsigned a = s[3], bg = 255 * (255 - a);
+            dst[j * tw + k] = (s[0] * a + bg) / 255 | (s[1] * a + bg) / 255 << 8 |
+                              (s[2] * a + bg) / 255 << 16;
+        }
+}
+
+/* decodes all frames of picture i; does nothing if they would not fit in RAM */
+static void animate(int i, const unsigned char *b, int len, int *used) {
+    int w, h, c, z = 0, *delay = NULL;
+    int frames = gif_frames(b, len), tw = thumbs[i][0], th = thumbs[i][1];
+    if (nanims == ANIMS || frames < 2 || !stbi_info_from_memory(b, len, &w, &h, &c)) return;
+    if ((long long)w * h * 4 * (frames + 2) > 8 * 1024 * 1024) return;
+    if (*used + (long long)tw * th * 4 * frames > IMG_RAM) return;
+    unsigned char *p = stbi_load_gif_from_memory(b, len, &delay, &w, &h, &z, &c, 4);
+    u32 *px = p && delay && z > 1 ? malloc((size_t)tw * th * 4 * z) : NULL;
+    if (!px) { if (p) stbi_image_free(p); free(delay); return; }
+    for (int f = 0; f < z; f++) scale_rgba(px + (size_t)f * tw * th, tw, th, p + (size_t)f * w * h * 4, w, h);
+    stbi_image_free(p);
+    *used += tw * th * 4 * z;
+    anims[nanims].img = i;
+    anims[nanims].n = z;
+    anims[nanims].cur = 0;
+    anims[nanims].delay = delay;
+    anims[nanims].px = px;
+    anims[nanims].next = 0;
+    nanims++;
+}
+
+/* moves visible GIFs to their next frame; returns 1 if the screen changed */
+static int tick(void) {
+    int changed = 0;
+    clock_t now = clock();
+    for (int a = 0; a < nanims; a++) {
+        int i = anims[a].img, seen = 0;
+        if (now < anims[a].next) continue;
+        for (int m = 0; m < nitems && !seen; m++) {
+            int y = TOP + items[m].y - scroll;
+            seen = items[m].img == i + 1 && y < BOT && y + (int)thumbs[i][1] > TOP;
+        }
+        if (!seen) continue;
+        anims[a].cur = (anims[a].cur + 1) % anims[a].n;
+        int size = thumbs[i][0] * thumbs[i][1], ms = anims[a].delay[anims[a].cur];
+        memcpy(&thumbs[i][2], anims[a].px + (size_t)anims[a].cur * size, size * 4);
+        anims[a].next = now + (clock_t)((ms < 20 ? 100 : ms) * (CLOCKS_PER_SEC / 1000.0));
+        changed = 1;
+    }
+    return changed;
+}
+
+#define FILES 300
+static char files[FILES][256];
+static char isdir[FILES];
+static int nfiles;
+
+/* the page listing one folder of the USB drive; cur is "usb:mass:/..." */
+static void usb_page(void) {
+    static char html[FILES * 420 + 1024];
+    char dir[URL], full[URL];
+    snprintf(dir, URL, "%s", cur + 4);
+    int n = snprintf(html, sizeof(html), "<h2>USB files</h2><p>");
+    for (const char *p = dir; *p && n < 900; p++)
+        n += snprintf(html + n, 8, *p == '<' ? "&lt;" : *p == '&' ? "&amp;" : "%c", *p);
+    n += snprintf(html + n, 64, "</p>");
+    nfiles = 0;
+    DIR *d = opendir(dir);
+    struct dirent *e;
+    while (d && nfiles < FILES && (e = readdir(d))) {
+        if (e->d_name[0] == '.') continue;
+        struct stat st;
+        snprintf(full, URL, "%s%s", dir, e->d_name);
+        if (strlen(full) >= sizeof(files[0]) - 1) continue;
+        strcpy(files[nfiles], full);
+        isdir[nfiles] = !stat(full, &st) && S_ISDIR(st.st_mode);
+        n += snprintf(html + n, 32, "<a href=usb:%d>", nfiles);
+        for (const char *p = e->d_name; *p; p++)
+            n += snprintf(html + n, 8, *p == '<' ? "&lt;" : *p == '&' ? "&amp;" : "%c", *p);
+        n += snprintf(html + n, 16, "%s</a><br>", isdir[nfiles] ? "/" : "");
+        nfiles++;
+    }
+    if (d) closedir(d);
+    else snprintf(html + n, 64, "<p>No USB drive found. Plug it in and press F11.</p>");
+    scroll = 0;
+    internal = 1;
+    render(html);
+    internal = 0;
+    status(d ? "%d items" : "No USB drive", nfiles);
+}
+
 static void load(void) {
     static char old[URL];
     stop_loading = 0;
-    char *body = fetch();
+    if (!strncmp(cur, "usb:", 4)) { usb_page(); return; }
+    if (!strncmp(cur, "mass:", 5) && has_ext(cur, " png jpg jpeg gif bmp webp ")) {
+        /* a picture: make a page that shows it */
+        static char pic[URL * 6];
+        int n = snprintf(pic, sizeof(pic), "<img src=\"");
+        for (const char *p = cur; *p && n < (int)sizeof(pic) - 16; p++)
+            n += snprintf(pic + n, 8, *p == '&' ? "&amp;" : "%c", *p);
+        snprintf(pic + n, 8, "\">");
+        snprintf(page, PAGE_MAX, "%s", pic);
+    }
+    char *body = !strncmp(cur, "mass:", 5) && has_ext(cur, " png jpg jpeg gif bmp webp ") ? page : fetch();
     if (!body) {
         if (stop_loading) status("Stopped");
         return;
     }
     scroll = 0;
-    render(body);
-    present();
     strcpy(old, cur);
+    char *copy = opt_css ? strdup(body) : NULL;
+    if (copy) {
+        static char sheet[4][URL];
+        int ns = 0;
+        for (char *l = copy; ns < 4 && (l = findi(l, "<link")); l += 5) {
+            char tg[1024], rel[32] = "", media[40] = "", href[URL];
+            snprintf(tg, sizeof(tg), "%.*s", (int)strcspn(l + 1, ">"), l + 1);
+            attr(tg, "rel", rel, sizeof(rel));
+            attr(tg, "media", media, sizeof(media));
+            if (strcasecmp(rel, "stylesheet") || findi(media, "print") || !attr(tg, "href", href, URL)) continue;
+            resolve(href, sheet[ns++]);
+        }
+        nrules = 0;
+        for (int i = 0; i < ns && !stop_loading; i++) {
+            strcpy(cur, sheet[i]);
+            status("Style %d/%d... (F9 stop)", i + 1, ns);
+            char *css = fetch();
+            strcpy(cur, old);
+            if (css && blen < 512 * 1024 && !strncmp(page + 9, "200", 3)) css_parse(css, css + blen);
+        }
+        stop_loading = 0;
+        keep_css = 1;
+        render(copy);
+        free(copy);
+    } else if (!opt_css) render(body);
+    else { status("Not enough memory"); return; }
+    present();
     for (int i = 0; opt_js && i < nscripts; i++) {
         if (check_stop()) { status("Stopped"); return; }
         strcpy(cur, ext_scripts[i]);
@@ -1113,7 +1709,8 @@ static void load(void) {
         if (!b || !thumbs || !thumbs[i]) continue;
         int webp = blen > 12 && !memcmp(b, "RIFF", 4) && !memcmp(b + 8, "WEBP", 4);
         if (webp ? !WebPGetInfo(b, blen, &w, &h) : !stbi_info_from_memory(b, blen, &w, &h, &c)) continue;
-        if ((long long)w * h > 1200000) { skipped++; continue; }
+        /* a photo opened from USB is alone on screen, so it may be bigger */
+        if ((long long)w * h > (strncmp(old, "mass:", 5) ? 1200000 : 2100000)) { skipped++; continue; }
         p = webp ? WebPDecodeRGBA(b, blen, &w, &h) : stbi_load_from_memory(b, blen, &w, &h, &c, 4);
         if (!p) { skipped++; continue; }
         /* real size; only shrink if wider than the screen */
@@ -1125,14 +1722,7 @@ static void load(void) {
         if (!pic) { skipped++; if (webp) WebPFree(p); else stbi_image_free(p); continue; }
         used += tw * th * 4;
         pic[0] = tw; pic[1] = th;
-        for (int j = 0; j < th; j++)
-            for (int k = 0; k < tw; k++)
-            {   /* transparent parts show the white page */
-                const unsigned char *s = p + ((j * h / th) * w + k * w / tw) * 4;
-                unsigned a = s[3], bg = 255 * (255 - a);
-                pic[2 + j * tw + k] = (s[0] * a + bg) / 255 | (s[1] * a + bg) / 255 << 8 |
-                                      (s[2] * a + bg) / 255 << 16;
-            }
+        scale_rgba(pic + 2, tw, th, p, w, h);
         int delta = th - (int)thumbs[i][1];
         free(thumbs[i]);
         thumbs[i] = pic;
@@ -1145,6 +1735,7 @@ static void load(void) {
                 break;
             }
         if (webp) WebPFree(p); else stbi_image_free(p);
+        if (blen > 6 && !memcmp(b, "GIF8", 4)) animate(i, b, blen, &used);
         present();
     }
     if (skipped) status("Done. %d pictures skipped (not enough RAM)", skipped);
@@ -1154,7 +1745,7 @@ static void load(void) {
 static int is_audio(const char *u) {
     static const char *ext[] = {"mp3","mp2","wav","aif","aiff","au","snd","ogg","flac","raw","pcm"};
     char path[URL];
-    snprintf(path, URL, "%.*s", (int)strcspn(u, "?#"), u);
+    snprintf(path, URL, "%.*s", (int)(strncmp(u, "mass:", 5) ? strcspn(u, "?#") : strlen(u)), u);
     char *dot = strrchr(path, '.');
     for (int i = 0; dot && i < 11; i++)
         if (!strcasecmp(dot + 1, ext[i])) return 1;
@@ -1186,11 +1777,29 @@ static void play(const char *url) {
     stop_loading = 0;
     strcpy(old, cur);
     snprintf(cur, URL, "%s", url);
-    unsigned char *d = (unsigned char *)fetch();
     int raw = findi(cur, ".raw") || findi(cur, ".pcm");
-    strcpy(cur, old);
-    if (!d) return;
-    int left = blen, n;
+    unsigned char *d, *own = NULL;
+    int left = 0, n;
+    if (!strncmp(cur, "mass:", 5)) {
+        FILE *f = fopen(url, "rb");
+        long size = 0;
+        if (f && !fseek(f, 0, SEEK_END)) size = ftell(f);
+        if (size > 0 && size <= 12 * 1024 * 1024) own = malloc(size);
+        if (own) {
+            status("Reading file...");
+            fseek(f, 0, SEEK_SET);
+            left = fread(own, 1, size, f);
+        }
+        if (f) fclose(f);
+        strcpy(cur, old);
+        if (!own) { status("Cannot read it (limit 12 MB)"); return; }
+        d = own;
+    } else {
+        d = (unsigned char *)fetch();
+        strcpy(cur, old);
+        if (!d) return;
+        left = blen;
+    }
     drwav wav;
     afmt.freq = 0;
     audsrv_set_volume(MAX_VOLUME);
@@ -1247,6 +1856,7 @@ static void play(const char *url) {
         }
     }
     audsrv_stop_audio();
+    free(own);
     status(afmt.freq ? "Stopped playing" : "Cannot play this file");
 }
 
@@ -1294,7 +1904,7 @@ static void go(void) {
         visit(to);
         return;
     }
-    if (strstr(addr, "://")) snprintf(to, URL, "%s", addr);
+    if (strstr(addr, "://") || !strncmp(addr, "mass:", 5)) snprintf(to, URL, "%s", addr);
     else if (strchr(addr, ' ') || !strchr(addr, '.')) {
         static char keep[URL];
         strcpy(keep, cur);
@@ -1327,11 +1937,11 @@ static void scroll_by(int move) {
 }
 
 static void settings_page(void) {
-    static char html[600];
+    static char html[900];
     snprintf(html, sizeof(html), "<h1>Settings</h1><p>Click a line to change it.</p>"
              "<p><a href=set:js>JavaScript: %s</a></p><p><a href=set:img>Pictures: %s</a></p>"
-             "<p><a href=set:cookie>Cookies: %s</a></p><p><a href=set:close>Back to the page</a></p>",
-             opt_js ? "ON" : "OFF", opt_img ? "ON" : "OFF", opt_cookie ? "ON" : "OFF");
+             "<p><a href=set:cookie>Cookies: %s</a></p><p><a href=set:css>Styles (CSS): %s</a></p><p><a href=set:usb>Open USB files</a></p><p><a href=set:close>Back to the page</a></p>",
+             opt_js ? "ON" : "OFF", opt_img ? "ON" : "OFF", opt_cookie ? "ON" : "OFF", opt_css ? "ON" : "OFF");
     editing = 0;
     scroll = 0;
     internal = 1;
@@ -1344,6 +1954,8 @@ static void setting(const char *s) {
     if (!strcmp(s, "set:js")) opt_js = !opt_js;
     else if (!strcmp(s, "set:img")) opt_img = !opt_img;
     else if (!strcmp(s, "set:cookie")) opt_cookie = !opt_cookie;
+    else if (!strcmp(s, "set:css")) opt_css = !opt_css;
+    else if (!strcmp(s, "set:usb")) { visit("usb:mass:/"); return; }
     else if (cur[0]) { load(); return; }
     else {
         static char empty[] = "<p>Press F4 or Triangle to type an address.</p>";
@@ -1356,6 +1968,15 @@ static void setting(const char *s) {
 
 static void click(void) {
     int link = hover();
+    if (link && !strncmp(links[link - 1], "usb:", 4)) {
+        int i = atoi(links[link - 1] + 4);
+        char to[URL];
+        if (i < 0 || i >= nfiles) return;
+        editing = 0;
+        if (isdir[i]) { snprintf(to, URL, "usb:%s/", files[i]); visit(to); }
+        else { snprintf(to, URL, "%s", files[i]); visit(to); }
+        return;
+    }
     if (link && !strncmp(links[link - 1], "set:", 4)) { setting(links[link - 1]); return; }
     if (link && !strncmp(links[link - 1], "form:", 5)) {
         /* pressing Search after typing sends it */
@@ -1388,7 +2009,7 @@ static void download(const char *url) {
     static char old[URL], path[96];
     char name[64];
     int n = 0;
-    if (!url[0] || !strncmp(url, "form:", 5) || !strncmp(url, "set:", 4)) return;
+    if (!url[0] || !strncmp(url, "form:", 5) || !strncmp(url, "set:", 4) || !strncmp(url, "usb:", 4)) return;
     stop_loading = 0;
     strcpy(old, cur);
     snprintf(cur, URL, "%s", url);
@@ -1438,7 +2059,7 @@ static void toggle_480p(void) {
 
 static void browse(void) {
     unsigned last = 0;
-    int analog = 0, over = 0, arrows = 0, shift = 0, speed = 3;
+    int analog = 0, over = 0, arrows = 0, shift = 0, speed = 3, pages = 0, glide = 4;
     for (;;) {
         int dirty = 0, n;
         unsigned down = 0, held = 0;
@@ -1461,8 +2082,6 @@ static void browse(void) {
         if (held & PAD_LEFT) { px -= 6; dirty = 1; }
         if (held & PAD_RIGHT) { px += 6; dirty = 1; }
         int move = 0;
-        if (held & PAD_UP) move = -24;
-        if (held & PAD_DOWN) move = 24;
         if (down & PAD_L1) move = -(BOT - TOP - 24);
         if (down & PAD_R1) move = BOT - TOP - 24;
         if (down & PAD_TRIANGLE) { formq[0] = 0; editing = 1; addr[0] = 0; dirty = 1; }
@@ -1477,9 +2096,15 @@ static void browse(void) {
             if (k.key == 0xE5) shift = on ? shift | 2 : shift & ~2;
             if (k.key >= 0x4F && k.key <= 0x52) bit = 1 << (k.key - 0x4F);  /* right left down up */
             arrows = on ? arrows | bit : arrows & ~bit;
+            if (k.key == 0x4B || k.key == 0x4E) {   /* Page Up / Down: glide while held */
+                int pg = k.key == 0x4B ? 1 : 2;
+                pages = on ? pages | pg : pages & ~pg;
+                continue;
+            }
             if (!on || bit) continue;
             dirty = 1;
             if (k.key == 0x3B) { download(target()); dirty = 0; } /* F2 */
+            else if (k.key == 0x44) { editing = 0; visit("usb:mass:/"); }   /* F11: USB files */
             else if (k.key == 0x45) toggle_480p();                  /* F12 */
             else if (k.key == 0x3C) settings_page();                /* F3 */
             else if (k.key == 0x3A) click();                                      /* F1 */
@@ -1487,8 +2112,6 @@ static void browse(void) {
             else if (k.key == 0x3E) { editing = 0; back(); }                 /* F5 */
             else if (k.key == 0x42) { stop_loading = 1; status("Stopped"); } /* F9: Stop */
             else if (k.key == 0x43) { if (cur[0]) { editing = 0; load(); } } /* F10: Reload */
-            else if (k.key == 0x4B) move = -(BOT - TOP - 24);                /* Page Up */
-            else if (k.key == 0x4E) move = BOT - TOP - 24;                   /* Page Down */
             else {
                 char c = typed(k.key, shift);
                 if (!c) continue;
@@ -1509,11 +2132,21 @@ static void browse(void) {
             if (speed < 12) speed++;
             dirty = 1;
         } else speed = 3;
+        /* smooth scrolling: starts slow, speeds up while held */
+        int up = (held & PAD_UP) || (pages & 1), dn = (held & PAD_DOWN) || (pages & 2);
+        /* arrow keys pushing against the top or bottom of the page scroll it too */
+        if ((arrows & 8) && py < TOP && scroll > 0) { py = TOP; up = 1; }
+        if ((arrows & 4) && py > BOT - 12 && scroll < docy + lineh - (BOT - TOP)) { py = BOT - 12; dn = 1; }
+        if (up || dn) {
+            move += up ? -glide : glide;
+            if (glide < 16) glide++;
+        } else glide = 4;
         if (px < 0) px = 0;
         if (py < 0) py = 0;
         if (px > W - 12) px = W - 12;
         if (py > H - 12) py = H - 12;
         if (move) { scroll_by(move); dirty = 1; }
+        if (tick()) dirty = 1;
         if (dirty) {
             int link = hover();
             if (link != over) { over = link; snprintf(msg, 74, "%s", link ? links[link - 1] : ""); }
@@ -1534,6 +2167,7 @@ int main(void) {
     scr_setCursor(0);
     LOAD(dev9_irx); LOAD(netman_irx); LOAD(smap_irx); LOAD(usbd_irx); LOAD(kbd_irx);
     LOAD(iomanx_irx); LOAD(filexio_irx); LOAD(bdm_irx); LOAD(fatfs_irx); LOAD(usbmass_irx);
+    fileXioInit();   /* lets fopen() and opendir() see the USB drive */
     SifLoadModule("rom0:SIO2MAN", 0, NULL);
     SifLoadModule("rom0:PADMAN", 0, NULL);
     SifLoadModule("rom0:LIBSD", 0, NULL);
@@ -1554,8 +2188,8 @@ int main(void) {
     wolfSSL_CTX_set_verify(ctx, WOLFSSL_VERIFY_NONE, 0);
     wolfSSL_CTX_SetIORecv(ctx, net_recv);
     wolfSSL_CTX_SetIOSend(ctx, net_send);
-    static char home[] = "<h1>PS2 Browser - version 10</h1><p>Type words to search, or an address, then press Enter.</p>"
-        "<ul><li>Arrows: move pointer<li>F1: click<li>F2: download<li>F3 or START: settings<li>F4: new address<li>F5: back<li>F9: stop loading<li>F10: reload<li>Page Up/Down: scroll</ul>"
+    static char home[] = "<h1>PS2 Browser - version 16 (HTML 4.01 + CSS)</h1><p>Type words to search, or an address, then press Enter.</p>"
+        "<ul><li>Arrows: move pointer<li>F1: click<li>F2: download<li>F3 or START: settings<li>F4: new address<li>F5: back<li>F9: stop loading<li>F10: reload<li>F11: USB files<li>Hold Page Up/Down: scroll</ul>"
         "<script>document.write('<p>JavaScript engine: Duktape active!</p>');</script>";
     render(home);
     present();

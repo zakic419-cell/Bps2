@@ -1,7 +1,7 @@
 EE_BIN = browser.elf
 IRX = dev9 netman smap usbd kbd iomanx filexio bdm fatfs usbmass audsrv
 EE_OBJS = main.o duktape.o $(IRX:%=%_irx.o)
-EE_LIBS = -ldebug -lkbd -lpad -laudsrv -lpatches -lwolfssl -lgraph -ldma -lnetman -lps2ip libwebpdec.a -lm
+EE_LIBS = -lfileXio -ldebug -lkbd -lpad -laudsrv -lpatches -lwolfssl -lgraph -ldma -lnetman -lps2ip libwebpdec.a -lm
 EE_INCS += -Ilibwebp -Ilibwebp/src
 WEBP_OBJS = $(patsubst %.c,%.o,$(wildcard libwebp/src/dec/*.c libwebp/src/dsp/*.c libwebp/src/utils/*.c))
 EE_INCS += -I$(PS2SDK)/ports/include

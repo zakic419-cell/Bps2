@@ -393,21 +393,6 @@ static void set_indent(int d) {
 
 static WOLFSSL_CTX *ctx;
 
-/* the last secure session of a few sites, to make the next connection quicker */
-#define HOSTS 8
-static struct { char name[256]; WOLFSSL_SESSION *tls; } hosts[HOSTS];
-
-static int find_session(const char *name) {
-    static int next;
-    for (int i = 0; i < HOSTS; i++)
-        if (!strcmp(hosts[i].name, name)) return i;
-    int i = next;
-    next = (next + 1) % HOSTS;
-    snprintf(hosts[i].name, sizeof(hosts[i].name), "%s", name);
-    hosts[i].tls = NULL;
-    return i;
-}
-
 static int net_recv(WOLFSSL *ssl, char *buf, int sz, void *c) {
     int n = recv(*(int *)c, buf, sz, 0);
     (void)ssl;
@@ -1527,12 +1512,24 @@ static char *fetch(void) {
         memset(&a, 0, sizeof(a));
         a.sin_family = AF_INET;
         a.sin_port = htons(port);
-        memcpy(&a.sin_addr, he->h_addr_list[0], 4);
-        s = socket(AF_INET, SOCK_STREAM, 0);
-        if (s < 0 || connect(s, (struct sockaddr *)&a, sizeof(a)) < 0) {
-            unsigned char *u = (unsigned char *)he->h_addr_list[0];
-            status("Connection failed: %d.%d.%d.%d port %d", u[0], u[1], u[2], u[3], port);
-            if (s >= 0) disconnect(s);
+        /* try every address of the site, three rounds, before giving up */
+        s = -1;
+        char ip[24] = "?";
+        for (int t = 0; t < 3 && s < 0 && !check_stop(); t++) {
+            for (int k = 0; k < 8 && he->h_addr_list[k]; k++) {
+                unsigned char *u = (unsigned char *)he->h_addr_list[k];
+                memcpy(&a.sin_addr, u, 4);
+                snprintf(ip, sizeof(ip), "%d.%d.%d.%d", u[0], u[1], u[2], u[3]);
+                s = socket(AF_INET, SOCK_STREAM, 0);
+                if (s < 0) break;
+                if (connect(s, (struct sockaddr *)&a, sizeof(a)) >= 0) break;
+                disconnect(s);
+                s = -1;
+            }
+            if (s < 0) sleep(1);
+        }
+        if (s < 0) {
+            status("Connection failed: %s port %d", ip, port);
             return NULL;
         }
         get_cookies(cur, jarline, sizeof(jarline), 0);
@@ -1557,10 +1554,7 @@ static char *fetch(void) {
 #endif
             wolfSSL_SetIOReadCtx(ssl, &s);
             wolfSSL_SetIOWriteCtx(ssl, &s);
-            int h = find_session(host);
-            if (hosts[h].tls) wolfSSL_set_session(ssl, hosts[h].tls);
             if (wolfSSL_connect(ssl) != WOLFSSL_SUCCESS) {
-                hosts[h].tls = NULL;
                 status("Secure connection error %d", wolfSSL_get_error(ssl, 0));
                 wolfSSL_free(ssl);
                 disconnect(s);
@@ -1570,7 +1564,6 @@ static char *fetch(void) {
             for (int at = 0, w; at < rawlen && !check_stop(); at += w)
                 if ((w = wolfSSL_write(ssl, raw + at, rawlen - at > 8192 ? 8192 : rawlen - at)) <= 0) break;
             while (len < PAGE_MAX && !check_stop() && (n = wolfSSL_read(ssl, page + len, PAGE_MAX - len)) > 0) len += n;
-            hosts[h].tls = wolfSSL_get_session(ssl);
             wolfSSL_free(ssl);
         } else {
             send(s, req, n, 0);

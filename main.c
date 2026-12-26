@@ -65,8 +65,7 @@ IRX(dev9_irx) IRX(netman_irx) IRX(smap_irx) IRX(usbd_irx) IRX(kbd_irx) IRX(audsr
 #define PAGE_MAX (8*1024*1024)
 #define LINKS 1500
 #define URL 512
-static char *page, links[LINKS][URL], cur[URL], hist[16][URL];
-static void convert_mode(void);
+static char page[PAGE_MAX + 1], links[LINKS][URL], cur[URL], hist[16][URL];
 static int nlinks, nhist;
 static int opt_js = 1, opt_img = 1, opt_cookie = 1, opt_css = 1;
 static int keep_css, pagebg = 0xFFFFFF;   /* settings (F3 or START) */
@@ -2616,7 +2615,6 @@ static void browse(void) {
             if (!on || bit) continue;
             dirty = 1;
             if (k.key == 0x3B) { download(target()); dirty = 0; } /* F2 */
-            else if (k.key == 0x40) { editing = 0; convert_mode(); }   /* F7: convert 3GP */
             else if (k.key == 0x3F) { editing = 0; visit("dl:"); }   /* F6: Downloads */
             else if (k.key == 0x44) { editing = 0; visit("usb:mass:/"); }   /* F11: USB files */
             else if (k.key == 0x45) toggle_480p();                  /* F12 */
@@ -2670,59 +2668,7 @@ static void browse(void) {
     }
 }
 
-const char *convert_3gp(const char *src, const char *dst, int (*tick)(int percent));
-
-static void convert_screen(const char *a, const char *b) {
-    rect(0, 0, W, H, WHITE);
-    draw(24, 40, a, BLACK, 1, 0, H);
-    draw(24, 64, b, LINKC, 1, 0, H);
-    flip();
-}
-
-static int convert_tick(int percent) {
-    kbd_rawkey k;
-    while (PS2KbdReadRaw(&k) > 0)
-        if (k.state == PS2KBD_RAWKEY_DOWN && k.key == 0x29) return 1;   /* Esc */
-    if (percent >= 0) {
-        char t[40];
-        snprintf(t, sizeof(t), "Converting... %d%%", percent);
-        convert_screen(t, "Esc cancels");
-    }
-    return 0;
-}
-
-/* F7: free the page, tabs and scripts, convert one file, then reload the page */
-static void convert_mode(void) {
-    char src[URL], dst[160], name[80];
-    if (!pick_file(src, sizeof(src))) { load(); return; }
-    clear_media();
-    render((char[]){0});
-    if (js_ctx) { duk_destroy_heap(js_ctx); js_ctx = NULL; }
-    free(postraw); postraw = NULL;
-    free(page); page = NULL;
-    const char *base = strrchr(src, '/');
-    snprintf(name, sizeof(name), "%.70s", base ? base + 1 : src);
-    char *dot = strrchr(name, '.');
-    if (dot) *dot = 0;
-    mkdir("mass:/Downloads", 0777);
-    for (int i = 1; i < 100; i++) {        /* never overwrite */
-        snprintf(dst, sizeof(dst), "mass:/Downloads/%s_%d.mpg", name, i);
-        FILE *old = fopen(dst, "rb");
-        if (!old) break;
-        fclose(old);
-    }
-    convert_screen("Opening file...", "");
-    const char *err = convert_3gp(src, dst, convert_tick);
-    convert_screen(err ? err : "Saved:", err ? "" : dst);
-    sleep(4);
-    page = malloc(PAGE_MAX + 1);
-    if (!page) { convert_screen("Out of memory, restart the browser", ""); SleepThread(); }
-    page[0] = 0;
-    if (cur[0]) load(); else dl_page();
-}
-
 int main(void) {
-    page = calloc(1, PAGE_MAX + 1);
     SifInitRpc(0);
     while (!SifIopReset("", 0));
     while (!SifIopSync());
@@ -2755,7 +2701,7 @@ int main(void) {
     wolfSSL_CTX_SetIORecv(ctx, net_recv);
     wolfSSL_CTX_SetIOSend(ctx, net_send);
     static char home[] = "<h1>PS2 Browser - version 25 (HTML 4.01 + CSS)</h1><p>Type words to search, or an address, then press Enter.</p>"
-        "<ul><li>Arrows: move pointer<li>F1: click<li>F2: download<li>F3 or START: settings<li>F4: new address<li>F5: back<li>F6: downloads<li>F7: convert 3GP to MPG<li>F9: stop loading<li>F10: reload<li>F11: USB files<li>Hold Page Up/Down: scroll</ul>"
+        "<ul><li>Arrows: move pointer<li>F1: click<li>F2: download<li>F3 or START: settings<li>F4: new address<li>F5: back<li>F6: downloads<li>F9: stop loading<li>F10: reload<li>F11: USB files<li>Hold Page Up/Down: scroll</ul>"
         "<script>document.write('<p>JavaScript engine: Duktape active!</p>');</script>";
     render(home);
     present();

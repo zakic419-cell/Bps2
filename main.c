@@ -60,6 +60,8 @@ IRX(dev9_irx) IRX(netman_irx) IRX(smap_irx) IRX(usbd_irx) IRX(kbd_irx) IRX(audsr
 #define URL 512
 static char page[PAGE_MAX + 1], links[LINKS][URL], cur[URL], hist[16][URL];
 static int nlinks, nhist;
+static int opt_js = 1, opt_img = 1, opt_cookie = 1;   /* settings (F3 or START) */
+static int internal;   /* set only while drawing our own settings page */
 static int blen;
 static int stop_loading = 0;
 static u64 pkt[12 + 640 * 64 / 2] __attribute__((aligned(64)));
@@ -403,6 +405,86 @@ static void endline(int space) {
     gap = 0;
 }
 
+/* ---- cookies: kept in RAM until the PS2 is switched off ---- */
+#define COOKIES 64
+static struct { char dom[128], path[128], name[64], val[512]; int hostonly, secure, httponly; } jar[COOKIES];
+static int jarnext;
+
+static void url_parts(const char *url, char *host, int max, const char **path) {
+    const char *p = strstr(url, "://");
+    p = p ? p + 3 : url;
+    int n = strcspn(p, "/?:");
+    snprintf(host, max, "%.*s", n, p);
+    const char *s = strchr(p, '/');
+    *path = s ? s : "/";
+}
+
+static int domain_ok(const char *host, const char *dom) {
+    int h = strlen(host), d = strlen(dom);
+    return h >= d && !strcasecmp(host + h - d, dom) && (h == d || host[h - d - 1] == '.');
+}
+
+/* line is "name=value; Domain=...; Path=...", from a server or from a script */
+static void set_cookie(const char *line, const char *url, int script) {
+    char host[128], dom[128], path[128] = "/", name[64], val[512];
+    const char *unused;
+    url_parts(url, host, sizeof(host), &unused);
+    snprintf(dom, sizeof(dom), "%s", host);
+    int hostonly = 1, secure = 0, httponly = 0, gone = 0;
+    if (!opt_cookie) return;
+    while (*line == ' ') line++;
+    int len = strcspn(line, ";"), eq = strcspn(line, "=;");
+    if (!eq || eq >= len || eq >= (int)sizeof(name) || len - eq > (int)sizeof(val)) return;
+    snprintf(name, sizeof(name), "%.*s", eq, line);
+    snprintf(val, sizeof(val), "%.*s", len - eq - 1, line + eq + 1);
+    for (const char *a = line + len; *a; a += strcspn(a, ";")) {
+        while (*a == ';' || *a == ' ') a++;
+        int al = strcspn(a, ";");
+        if (!strncasecmp(a, "domain=", 7)) {
+            const char *d = a + 7 + (a[7] == '.');
+            char want[128];
+            snprintf(want, sizeof(want), "%.*s", (int)strcspn(d, "; "), d);
+            if (!strchr(want, '.') || !domain_ok(host, want)) return;   /* not this site's to set */
+            strcpy(dom, want);
+            hostonly = 0;
+        } else if (!strncasecmp(a, "path=/", 6)) snprintf(path, sizeof(path), "%.*s", al - 5, a + 5);
+        else if (!strncasecmp(a, "secure", 6)) secure = 1;
+        else if (!strncasecmp(a, "httponly", 8)) httponly = !script;
+        else if (!strncasecmp(a, "max-age=", 8)) gone |= atoi(a + 8) <= 0;
+        else if (!strncasecmp(a, "expires=", 8)) {
+            char when[48];   /* no clock to rely on: 1970 means "delete" */
+            snprintf(when, sizeof(when), "%.*s", al - 8, a + 8);
+            gone |= strstr(when, "1970") != NULL;
+        }
+    }
+    int k = -1;
+    for (int i = 0; i < COOKIES; i++)
+        if (jar[i].name[0] && !strcmp(jar[i].name, name) && !strcasecmp(jar[i].dom, dom) && !strcmp(jar[i].path, path)) k = i;
+    if (k >= 0 && script && jar[k].httponly) return;
+    if (gone) { if (k >= 0) jar[k].name[0] = 0; return; }
+    for (int i = 0; k < 0 && i < COOKIES; i++) if (!jar[i].name[0]) k = i;
+    if (k < 0) k = jarnext++ % COOKIES;
+    strcpy(jar[k].dom, dom); strcpy(jar[k].path, path); strcpy(jar[k].name, name); strcpy(jar[k].val, val);
+    jar[k].hostonly = hostonly; jar[k].secure = secure; jar[k].httponly = httponly;
+}
+
+/* "a=1; b=2" for this address */
+static void get_cookies(const char *url, char *out, int max, int script) {
+    char host[128];
+    const char *path;
+    url_parts(url, host, sizeof(host), &path);
+    int n = 0, tls = !strncmp(url, "https://", 8);
+    out[0] = 0;
+    for (int i = 0; opt_cookie && i < COOKIES; i++) {
+        if (!jar[i].name[0] || (jar[i].secure && !tls) || (script && jar[i].httponly)) continue;
+        if (jar[i].hostonly ? strcasecmp(host, jar[i].dom) : !domain_ok(host, jar[i].dom)) continue;
+        int pl = strlen(jar[i].path);
+        if (strncmp(path, jar[i].path, pl) || (jar[i].path[pl - 1] != '/' && path[pl] && path[pl] != '/' && path[pl] != '?')) continue;
+        int need = strlen(jar[i].name) + strlen(jar[i].val) + 3;
+        if (n + need < max) n += snprintf(out + n, max - n, "%s%s=%s", n ? "; " : "", jar[i].name, jar[i].val);
+    }
+}
+
 /* ---- JavaScript (Duktape) ---- */
 static duk_context *js_ctx = NULL;
 
@@ -480,6 +562,18 @@ static void *js_realloc(void *u, void *ptr, duk_size_t n) {
     return q;
 }
 
+static duk_ret_t js_get_cookie(duk_context *dc) {
+    char all[1500];
+    get_cookies(cur, all, sizeof(all), 1);
+    duk_push_string(dc, all);
+    return 1;
+}
+
+static duk_ret_t js_set_cookie(duk_context *dc) {
+    set_cookie(duk_safe_to_string(dc, 0), cur, 1);
+    return 0;
+}
+
 static void js_reset(void) {
     if (js_ctx) {
         duk_destroy_heap(js_ctx);
@@ -504,6 +598,10 @@ static void js_reset(void) {
     duk_put_prop_string(js_ctx, -2, "write");
     duk_push_c_function(js_ctx, js_doc_write, DUK_VARARGS);
     duk_put_prop_string(js_ctx, -2, "writeln");
+    duk_push_string(js_ctx, "cookie");
+    duk_push_c_function(js_ctx, js_get_cookie, 0);
+    duk_push_c_function(js_ctx, js_set_cookie, 1);
+    duk_def_prop(js_ctx, -4, DUK_DEFPROP_HAVE_GETTER | DUK_DEFPROP_HAVE_SETTER);
     duk_put_global_string(js_ctx, "document");
 
     /* window -> global */
@@ -512,7 +610,7 @@ static void js_reset(void) {
 }
 
 static void js_eval(const char *code) {
-    if (!js_ctx || !code || !code[0]) return;
+    if (!opt_js || !js_ctx || !code || !code[0]) return;
     if (duk_peval_string(js_ctx, code) != 0) {
         /* ignore minor script errors so the page continues rendering */
     }
@@ -687,7 +785,8 @@ static void render(char *s) {
                 if (!close && nlinks < LINKS && attr(tag, "href", val, URL) && val[0] != '#'
                     && strncasecmp(val, "javascript:", 11) && strncasecmp(val, "mailto:", 7)) {
                     val[strcspn(val, "#")] = 0;
-                    resolve(val, links[nlinks++]);
+                    if (internal && !strncmp(val, "set:", 4)) snprintf(links[nlinks++], URL, "%s", val);
+                    else resolve(val, links[nlinks++]);
                     link = 1;
                 }
             } else if (!strcmp(name, "center")) {
@@ -746,7 +845,7 @@ static void render(char *s) {
                 }
             } else if (!strcmp(name, "img") || (!close && !strcmp(name, "video"))) {
                 /* lazy-loaded thumbnails keep the real address in data-src */
-                if ((attr(tag, "data-src", val, URL) || attr(tag, "poster", val, URL) ||
+                if (opt_img && (attr(tag, "data-src", val, URL) || attr(tag, "poster", val, URL) ||
                      attr(tag, "src", val, URL)) && strncmp(val, "data:", 5) && !(name[0] == 'v' && strstr(val, ".mp4"))) {
                     resolve(val, abs_url);
                     int slot = add_image_slot(abs_url);
@@ -860,7 +959,7 @@ static char *fetch(void) {
     if (tab) { snprintf(data, URL, "%s", tab + 1); *tab = 0; }
     for (int hop = 0; hop < 10; hop++) {
         if (check_stop()) return NULL;
-        char host[256], req[2048], extra[128] = "";
+        char host[256], req[4096], extra[1800] = "", jarline[1500];
         const char *p, *path;
         int tls = !strncmp(cur, "https://", 8);
         int port = tls ? 443 : 80, len = 0, n, s;
@@ -886,7 +985,9 @@ static char *fetch(void) {
             if (s >= 0) disconnect(s);
             return NULL;
         }
-        if (data[0]) snprintf(extra, sizeof(extra), "Content-Type: application/x-www-form-urlencoded\r\n"
+        get_cookies(cur, jarline, sizeof(jarline), 0);
+        if (jarline[0]) snprintf(extra, sizeof(extra), "Cookie: %s\r\n", jarline);
+        if (data[0]) snprintf(extra + strlen(extra), sizeof(extra) - strlen(extra), "Content-Type: application/x-www-form-urlencoded\r\n"
                               "Content-Length: %d\r\n", (int)strlen(data));
         n = snprintf(req, sizeof(req), "%s %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: %s\r\n"
                      "Accept: text/html,image/webp,*/*\r\nAccept-Encoding: identity\r\nConnection: close\r\n%s\r\n%s", data[0] ? "POST" : "GET", path, host,
@@ -922,6 +1023,13 @@ static char *fetch(void) {
         if (!body) { status("Bad reply from server"); return NULL; }
         *body = 0;
         body += 4;
+        for (char *sc = page; (sc = findi(sc, "\r\nSet-Cookie:")); ) {
+            sc += 13;
+            char *end = sc + strcspn(sc, "\r\n"), saved = *end;
+            *end = 0;
+            set_cookie(sc, cur, 0);
+            *end = saved;
+        }
         char *loc = findi(page, "\r\nLocation:");
         blen = len - (int)(body - page);
         if (!loc || !strchr("3", page[9])) {
@@ -984,7 +1092,7 @@ static void load(void) {
     render(body);
     present();
     strcpy(old, cur);
-    for (int i = 0; i < nscripts; i++) {
+    for (int i = 0; opt_js && i < nscripts; i++) {
         if (check_stop()) { status("Stopped"); return; }
         strcpy(cur, ext_scripts[i]);
         status("Script %d/%d... (F9 stop)", i + 1, nscripts);
@@ -1218,8 +1326,37 @@ static void scroll_by(int move) {
     if (scroll < 0) scroll = 0;
 }
 
+static void settings_page(void) {
+    static char html[600];
+    snprintf(html, sizeof(html), "<h1>Settings</h1><p>Click a line to change it.</p>"
+             "<p><a href=set:js>JavaScript: %s</a></p><p><a href=set:img>Pictures: %s</a></p>"
+             "<p><a href=set:cookie>Cookies: %s</a></p><p><a href=set:close>Back to the page</a></p>",
+             opt_js ? "ON" : "OFF", opt_img ? "ON" : "OFF", opt_cookie ? "ON" : "OFF");
+    editing = 0;
+    scroll = 0;
+    internal = 1;
+    render(html);
+    internal = 0;
+    present();
+}
+
+static void setting(const char *s) {
+    if (!strcmp(s, "set:js")) opt_js = !opt_js;
+    else if (!strcmp(s, "set:img")) opt_img = !opt_img;
+    else if (!strcmp(s, "set:cookie")) opt_cookie = !opt_cookie;
+    else if (cur[0]) { load(); return; }
+    else {
+        static char empty[] = "<p>Press F4 or Triangle to type an address.</p>";
+        render(empty);
+        scroll = 0;
+        return;
+    }
+    settings_page();
+}
+
 static void click(void) {
     int link = hover();
+    if (link && !strncmp(links[link - 1], "set:", 4)) { setting(links[link - 1]); return; }
     if (link && !strncmp(links[link - 1], "form:", 5)) {
         /* pressing Search after typing sends it */
         if (editing && addr[0] && !strcmp(formq, links[link - 1] + 5)) { go(); return; }
@@ -1251,7 +1388,7 @@ static void download(const char *url) {
     static char old[URL], path[96];
     char name[64];
     int n = 0;
-    if (!url[0] || !strncmp(url, "form:", 5)) return;
+    if (!url[0] || !strncmp(url, "form:", 5) || !strncmp(url, "set:", 4)) return;
     stop_loading = 0;
     strcpy(old, cur);
     snprintf(cur, URL, "%s", url);
@@ -1333,6 +1470,7 @@ static void browse(void) {
         if (down & PAD_CROSS) { click(); dirty = 1; }
         if (down & PAD_SQUARE) { download(target()); dirty = 1; }
         if (down & PAD_SELECT) { toggle_480p(); dirty = 1; }
+        if (down & PAD_START) { settings_page(); dirty = 1; }
         while (PS2KbdReadRaw(&k) > 0) {
             int on = k.state == PS2KBD_RAWKEY_DOWN, bit = 0;
             if (k.key == 0xE1) shift = on ? shift | 1 : shift & ~1;
@@ -1343,6 +1481,7 @@ static void browse(void) {
             dirty = 1;
             if (k.key == 0x3B) { download(target()); dirty = 0; } /* F2 */
             else if (k.key == 0x45) toggle_480p();                  /* F12 */
+            else if (k.key == 0x3C) settings_page();                /* F3 */
             else if (k.key == 0x3A) click();                                      /* F1 */
             else if (k.key == 0x3D) { formq[0] = 0; editing = 1; addr[0] = 0; } /* F4 */
             else if (k.key == 0x3E) { editing = 0; back(); }                 /* F5 */
@@ -1416,7 +1555,7 @@ int main(void) {
     wolfSSL_CTX_SetIORecv(ctx, net_recv);
     wolfSSL_CTX_SetIOSend(ctx, net_send);
     static char home[] = "<h1>PS2 Browser - version 10</h1><p>Type words to search, or an address, then press Enter.</p>"
-        "<ul><li>Arrows: move pointer<li>F1: click<li>F2: download<li>F4: new address<li>F5: back<li>F9: stop loading<li>F10: reload<li>Page Up/Down: scroll</ul>"
+        "<ul><li>Arrows: move pointer<li>F1: click<li>F2: download<li>F3 or START: settings<li>F4: new address<li>F5: back<li>F9: stop loading<li>F10: reload<li>Page Up/Down: scroll</ul>"
         "<script>document.write('<p>JavaScript engine: Duktape active!</p>');</script>";
     render(home);
     present();

@@ -116,7 +116,7 @@ static int nitems, ntext, scroll, px = 320, py = 224, editing;
 static char addr[URL], msg[80];
 /* forms: every box keeps what was typed until a button sends it */
 enum { F_TEXT, F_PASS, F_AREA, F_HIDDEN, F_CHECK, F_RADIO, F_SUBMIT, F_SELECT, F_FILE };
-#define FIELDS 100
+#define FIELDS 200
 #define FORMS 16
 static struct { short form, type, on, opt, nopt, sel; char name[64], value[512]; } fields[FIELDS];
 static char optpool[16384];     /* "label\0value\0" for every <option> */
@@ -724,6 +724,41 @@ static void js_reset(void) {
     if (duk_peval_string(js_ctx, prelude) != 0)
         printf("prelude: %s\n", duk_safe_to_string(js_ctx, -1));
     duk_pop(js_ctx);
+
+    static const char *more =
+        "(function(){\n"
+        "var A='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';\n"
+        "window.btoa=function(s){s=String(s);var o='',i,n;for(i=0;i<s.length;i+=3){\n"
+        "n=s.charCodeAt(i)<<16|(s.charCodeAt(i+1)||0)<<8|(s.charCodeAt(i+2)||0);\n"
+        "o+=A.charAt(n>>18&63)+A.charAt(n>>12&63)+(i+1<s.length?A.charAt(n>>6&63):'=')+(i+2<s.length?A.charAt(n&63):'=');}return o;};\n"
+        "window.atob=function(s){var o='',b=0,c=0,i,v;for(i=0;i<s.length;i++){v=A.indexOf(s.charAt(i));if(v<0)continue;\n"
+        "b=(b<<6|v)&0xffffff;c+=6;if(c>=8){c-=8;o+=String.fromCharCode(b>>c&255);}}return o;};\n"
+        "if(!window.Promise){\n"
+        "var P=window.Promise=function(f){var p=this;p.q=[];p.s=0;var done=false;\n"
+        "function set(s,v){p.s=s;p.v=v;p.q.forEach(run);p.q=[];}\n"
+        "function rej(e){if(!done){done=true;set(2,e);}}\n"
+        "function res(v){if(done)return;done=true;if(v&&typeof v.then=='function'){v.then(function(x){set(1,x);},function(e){set(2,e);});}else set(1,v);}\n"
+        "function run(h){setTimeout(function(){var f=p.s==1?h[0]:h[1];\n"
+        "if(typeof f!='function'){(p.s==1?h[2]:h[3])(p.v);return;}\n"
+        "try{h[2](f(p.v));}catch(e){h[3](e);}});}\n"
+        "p.then=function(a,b){return new P(function(x,y){var h=[a,b,x,y];if(p.s)run(h);else p.q.push(h);});};\n"
+        "p['catch']=function(b){return p.then(null,b);};\n"
+        "try{f(res,rej);}catch(e){rej(e);}};\n"
+        "P.resolve=function(v){return new P(function(r){r(v);});};\n"
+        "P.reject=function(e){return new P(function(r,j){j(e);});};}\n"
+        "window.queueMicrotask=function(f){setTimeout(f);};\n"
+        "if(!Object.assign)Object.assign=function(t){for(var i=1;i<arguments.length;i++)for(var k in arguments[i])t[k]=arguments[i][k];return t;};\n"
+        "if(!Array.from)Array.from=function(a,f){var r=[],i;for(i=0;a&&i<a.length;i++)r.push(f?f(a[i],i):a[i]);return r;};\n"
+        "if(!Array.prototype.includes)Object.defineProperty(Array.prototype,'includes',{value:function(x){return this.indexOf(x)>=0;},writable:true,configurable:true});\n"
+        "window.matchMedia=function(){return {matches:false,addListener:function(){},addEventListener:function(){}};};\n"
+        "window.getComputedStyle=function(e){return (e&&e.style)||{};};\n"
+        "window.Image=function(){this.src='';};\n"
+        "window.history={length:1,pushState:function(){},replaceState:function(){},back:function(){},forward:function(){}};\n"
+        "window.scrollTo=window.scrollBy=window.focus=window.blur=function(){};\n"
+        "})();\n";
+    if (duk_peval_string(js_ctx, more) != 0)
+        printf("more: %s\n", duk_safe_to_string(js_ctx, -1));
+    duk_pop(js_ctx);
 }
 
 static void js_eval(const char *code) {
@@ -1076,6 +1111,22 @@ static void css_pop(void) {
     style = stk[nstk].style;
 }
 
+/* buttons that only open a page, e.g. onclick="location.href='x'": get the address */
+static int click_url(const char *tag, char *out, int max) {
+    char js[512];
+    if (!attr(tag, "onclick", js, sizeof(js))) return 0;
+    char *p = findi(js, "location");
+    if (!p) p = findi(js, "window.open");
+    if (!p) return 0;
+    p = strpbrk(p, "'\"");
+    if (!p) return 0;
+    char q = *p++, *e = strchr(p, q);
+    if (!e || e == p) return 0;
+    *e = 0;
+    snprintf(out, max, "%s", p);
+    return 1;
+}
+
 static void render(char *s) {
     u32 fontc = 0;
     center = palign = linestart = indent = style = 0;
@@ -1130,7 +1181,7 @@ static void render(char *s) {
                 if (!attr(tag, "src", val, URL)) {
                     char saved = *e;
                     *e = 0;
-                    js_eval(s);
+                    if (e - s < 64 * 1024) js_eval(s);   /* skip huge scripts */
                     *e = saved;
                 }
                 s = e;
@@ -1295,6 +1346,8 @@ static void render(char *s) {
                     int f = new_field(type[0] == 'c' ? F_CHECK : F_RADIO, fname, has ? v : "on");
                     if (f >= 0) fields[f].on = attr(tag, "checked", d, sizeof(d));
                     place(f, "", 3);
+                } else if (!strcmp(type, "button") && click_url(tag, val, URL)) {
+                    linkline(has && v[0] ? v : "Button", val);
                 } else if (!strcmp(type, "submit") || !strcmp(type, "image") || !strcmp(type, "button")) {
                     char label[40];
                     snprintf(label, sizeof(label), " %.30s ", has && v[0] ? v : "OK");
@@ -1325,13 +1378,32 @@ static void render(char *s) {
                 label[k++] = ' ';
                 label[k] = 0;
                 s = e;
-                int f = new_field(F_SUBMIT, fname, v);
-                if (f >= 0 && strcasecmp(type, "submit")) fields[f].form = -1;
-                place(f, label, k);
-            } else if (!strcmp(name, "img") || (!close && !strcmp(name, "video"))) {
+                if (click_url(tag, val, URL)) linkline(label, val);
+                else {
+                    int f = new_field(F_SUBMIT, fname, v);
+                    if (f >= 0 && strcasecmp(type, "submit")) fields[f].form = -1;
+                    place(f, label, k);
+                }
+            } else if (!close && in(name, " video audio source ")) {
+                /* HTML5 media: a link to play or save it */
+                if (attr(tag, "src", val, URL) && val[0] && strncmp(val, "data:", 5) && strncmp(val, "blob:", 5))
+                    linkline(name[0] == 'a' ? "[Audio: open]" : "[Video / media: open]", val);
+                if (opt_img && name[0] == 'v' && attr(tag, "poster", val, URL)) {
+                    resolve(val, abs_url);
+                    int slot = add_image_slot(abs_url);
+                    if (slot) {
+                        endline(0);
+                        Item *it = add();
+                        if (it) { it->img = slot; it->link = 0; }
+                        lineh = IH + 4;
+                        blank = 0;
+                        newline();
+                    }
+                }
+            } else if (!strcmp(name, "img")) {
                 /* lazy-loaded thumbnails keep the real address in data-src */
                 if (opt_img && (attr(tag, "data-src", val, URL) || attr(tag, "poster", val, URL) ||
-                     attr(tag, "src", val, URL)) && strncmp(val, "data:", 5) && !(name[0] == 'v' && strstr(val, ".mp4"))) {
+                     attr(tag, "src", val, URL)) && strncmp(val, "data:", 5) && 1) {
                     resolve(val, abs_url);
                     int slot = add_image_slot(abs_url);
                     if (slot) {
@@ -1392,7 +1464,7 @@ static void render(char *s) {
                     if (!close) attr(tag, "align", al, sizeof(al));
                     palign = !strcasecmp(al, "center") ? 1 : !strcasecmp(al, "right") ? 2 : 0;
                 }
-            } else if (in(name, " div section article header footer nav main aside caption figure figcaption legend address ")) {
+            } else if (in(name, " div section article header footer nav main aside caption figure figcaption legend address details summary dialog ")) {
                 endline(0);
             }
             int isvoid = in(name, " br hr img input meta link base area frame ") || (t && tag[t - 1] == '/');
@@ -1407,11 +1479,7 @@ static void render(char *s) {
                 Css c = css_for(name, tag);
                 int root = !strcmp(name, "body") || !strcmp(name, "html");
                 if (root && c.bg >= 0) pagebg = c.bg;
-                if (c.disp == 1 && !root) {
-                    char *e = isvoid ? NULL : closing(s, name);
-                    if (e) s = e;   /* hidden: jump to its closing tag */
-                    if (e) continue;
-                }
+                /* "display: none" is ignored on purpose, so hidden menus and buttons show */
                 int any = c.color >= 0 || c.size >= 0 || c.align >= 0 || c.deco >= 0;
                 int nested = nstk && !strcmp(stk[nstk - 1].name, name) && !in(name, " p li tr td th dt dd ");
                 if (any && !isvoid && nstk < 32) {
@@ -2182,24 +2250,50 @@ static void feed_sound(plm_t *plm, double now, double *heard) {
 
 static double since(clock_t start) { return (double)(clock() - start) / CLOCKS_PER_SEC; }
 
-/* F9 or Circle stops the video */
-static int video_stop(void) {
+/* ---- media panel ---- */
+enum { M_NONE, M_STOP, M_PREV, M_NEXT, M_DELETE, M_PAUSE };
+static unsigned pad_prev = 0xffff;
+
+static void panel(const char *text) {
+    rect(0, H - 16, W, 16, BLACK);
+    draw(8, H - 14, text, WHITE, 1, 0, H);
+}
+
+/* what the controller asks for (only new presses count) */
+static int media_key(void) {
     struct padButtonStatus b;
     int st = padGetState(0, 0);
-    if ((st == PAD_STATE_STABLE || st == PAD_STATE_FINDCTP1) && padRead(0, 0, &b) && ((0xffff ^ b.btns) & PAD_CIRCLE))
-        return 1;
-    return check_stop();
+    kbd_rawkey k;
+    while (PS2KbdReadRaw(&k) > 0) {
+        if (k.state != PS2KBD_RAWKEY_DOWN) continue;
+        if (k.key == 0x29 || k.key == 0x42) return M_STOP;    /* Esc, F9 */
+        if (k.key == 0x50) return M_PREV;                     /* Left */
+        if (k.key == 0x4F) return M_NEXT;                     /* Right */
+        if (k.key == 0x4C) return M_DELETE;                   /* Delete */
+        if (k.key == 0x2C || k.key == 0x28) return M_PAUSE;   /* Space, Enter */
+    }
+    if ((st != PAD_STATE_STABLE && st != PAD_STATE_FINDCTP1) || !padRead(0, 0, &b)) return M_NONE;
+    unsigned held = 0xffff ^ b.btns, down = held & ~pad_prev;
+    pad_prev = held;
+    if (down & PAD_CIRCLE) return M_STOP;
+    if (down & (PAD_L1 | PAD_LEFT)) return M_PREV;
+    if (down & (PAD_R1 | PAD_RIGHT)) return M_NEXT;
+    if (down & PAD_TRIANGLE) return M_DELETE;
+    if (down & PAD_CROSS) return M_PAUSE;
+    return M_NONE;
 }
 
 /* MPEG-1 video with MP2 sound, read from the drive a piece at a time */
-static void play_video(const char *path) {
+static int play_video(const char *path) {
+    int act = M_NONE;
+    pad_prev = 0xffff;
     stop_loading = 0;
     status("Opening video... (F9 stop)");
     plm_t *plm = plm_create_with_filename(path);
     if (!plm || plm_get_width(plm) <= 0) {
         if (plm) plm_destroy(plm);
         status("Not an MPEG-1 video");
-        return;
+        return M_NONE;
     }
     int sound = plm_get_num_audio_streams(plm) > 0;
     if (sound) {
@@ -2216,7 +2310,17 @@ static void play_video(const char *path) {
     double heard = 0, first = -1;
     int skipped = 0;
     plm_frame_t *f;
-    while (!video_stop() && (f = plm_decode_video(plm))) {
+    while ((f = plm_decode_video(plm))) {
+        act = media_key();
+        if (act == M_PAUSE) {
+            clock_t p = clock();
+            panel("PAUSED  Space/X:play Esc/O:close Arrows:prev/next Del:delete");
+            flip_rows(H - 16, H);
+            while ((act = media_key()) == M_NONE) usleep(20000);
+            start += clock() - p;   /* the pause does not count */
+            if (act == M_PAUSE) act = M_NONE;
+        }
+        if (act != M_NONE) break;
         if (first < 0) first = f->time;
         double due = f->time - first;
         /* the sound follows the clock; a slow picture drops frames to catch up */
@@ -2229,11 +2333,67 @@ static void play_video(const char *path) {
         skipped = 0;
         show_frame(f);
         flip_rows(vtop, vbottom);
+        panel("Space/X:pause Esc/O:close Arrows:prev/next Del:delete");
+        flip_rows(H - 16, H);
     }
     if (sound) audsrv_stop_audio();
     plm_destroy(plm);
     stop_loading = 0;
     status("Video finished");
+    return act;
+}
+
+/* shows USB pictures and videos one after another, with delete */
+static void media(const char *first) {
+    static char list[200][URL], back[URL], dir[URL], file[URL];
+    int n = 0, at = 0;
+    snprintf(file, URL, "%s", first);
+    char *slash = strrchr(file, '/');
+    if (!slash) return;
+    snprintf(dir, URL, "%.*s", (int)(slash - file + 1), file);
+    DIR *d = opendir(dir);
+    struct dirent *e;
+    while (d && n < 200 && (e = readdir(d))) {
+        if (!has_ext(e->d_name, " png jpg jpeg gif bmp webp mpg mpeg ")) continue;
+        if (strlen(dir) + strlen(e->d_name) >= URL) continue;
+        snprintf(list[n], URL, "%s%s", dir, e->d_name);
+        if (!strcmp(list[n], file)) at = n;
+        n++;
+    }
+    if (d) closedir(d);
+    if (!n) return;
+    snprintf(back, URL, "%s", cur);
+    while (n) {
+        int video = has_ext(list[at], " mpg mpeg "), act = M_NONE;
+        if (video) act = play_video(list[at]);
+        else {
+            snprintf(cur, URL, "%s", list[at]);
+            load();
+        }
+        if (act == M_NONE) {
+            panel(video ? "Ended  Space/X:replay Esc/O:close Arrows:prev/next Del:delete"
+                        : "Esc/O:close  Arrows/L1/R1:prev/next  Del/Triangle:delete");
+            flip();
+            pad_prev = 0xffff;
+            while ((act = media_key()) == M_NONE || (act == M_PAUSE && !video)) usleep(20000);
+        }
+        if (act == M_STOP) break;
+        if (act == M_PREV) at = (at + n - 1) % n;
+        if (act == M_NEXT) at = (at + 1) % n;
+        if (act == M_DELETE) {
+            panel("Delete this file?  Del/Triangle: yes   Esc/O: no");
+            flip();
+            while ((act = media_key()) != M_DELETE && act != M_STOP) usleep(20000);
+            if (act == M_DELETE && !unlink(list[at])) {
+                n--;
+                for (int i = at; i < n; i++) strcpy(list[i], list[i + 1]);
+                if (at >= n) at = 0;
+            }
+        }
+    }
+    stop_loading = 0;
+    snprintf(cur, URL, "%s", back);
+    load();
 }
 
 static void visit(const char *to) {
@@ -2252,6 +2412,10 @@ static void visit(const char *to) {
         }
         real[n] = 0;
         to = real;
+    }
+    if (!strncmp(cur, "usb:", 4) && !strncmp(to, "mass:", 5) && has_ext(to, " png jpg jpeg gif bmp webp mpg mpeg ")) {
+        media(to);
+        return;
     }
     if (has_ext(to, " mpg mpeg ")) {
         if (!strncmp(to, "mass:", 5)) { play_video(to); return; }

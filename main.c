@@ -691,6 +691,39 @@ static void js_reset(void) {
     /* window -> global */
     duk_push_global_object(js_ctx);
     duk_put_global_string(js_ctx, "window");
+
+    /* common things websites expect, written in JavaScript */
+    static const char *prelude =
+        "var self=window;\n"
+        "window.navigator={userAgent:'PS2Browser/1.0',language:'en',cookieEnabled:true,onLine:true};\n"
+        "window.screen={width:640,height:480};\n"
+        "window.innerWidth=640;window.innerHeight=480;\n"
+        "window.__q=[];\n"
+        "window.setTimeout=function(f){if(__q.length<50)__q.push(f);return __q.length;};\n"
+        "window.setInterval=window.setTimeout;\n"
+        "window.requestAnimationFrame=window.setTimeout;\n"
+        "window.clearTimeout=window.clearInterval=function(i){if(i>0)__q[i-1]=null;};\n"
+        "window.__run=function(){for(var i=0;i<__q.length&&i<50;i++){try{if(typeof __q[i]=='function')__q[i]();}catch(e){}}__q=[];};\n"
+        "window.addEventListener=function(n,f){if(n=='load'||n=='DOMContentLoaded')setTimeout(f);};\n"
+        "window.removeEventListener=function(){};\n"
+        "(function(){var s={};window.localStorage=window.sessionStorage={\n"
+        "getItem:function(k){return s.hasOwnProperty('$'+k)?s['$'+k]:null;},\n"
+        "setItem:function(k,v){s['$'+k]=String(v);},\n"
+        "removeItem:function(k){delete s['$'+k];},\n"
+        "clear:function(){s={};}};})();\n"
+        "function __el(){return {style:{},children:[],innerHTML:'',textContent:'',value:'',\n"
+        "classList:{add:function(){},remove:function(){},toggle:function(){},contains:function(){return false;}},\n"
+        "setAttribute:function(k,v){this[k]=v;},getAttribute:function(k){return this[k]||null;},\n"
+        "appendChild:function(c){this.children.push(c);return c;},\n"
+        "addEventListener:function(){},removeEventListener:function(){}};}\n"
+        "document.createElement=__el;\n"
+        "document.body=__el();document.documentElement=__el();document.head=__el();\n"
+        "document.getElementById=document.querySelector=function(){return null;};\n"
+        "document.getElementsByTagName=document.getElementsByClassName=document.querySelectorAll=function(){return [];};\n"
+        "document.addEventListener=window.addEventListener;\n";
+    if (duk_peval_string(js_ctx, prelude) != 0)
+        printf("prelude: %s\n", duk_safe_to_string(js_ctx, -1));
+    duk_pop(js_ctx);
 }
 
 static void js_eval(const char *code) {
@@ -1920,6 +1953,7 @@ static void load(void) {
         if (stop_loading) { status("Stopped"); return; }
         if (js_body && blen < 256 * 1024) js_eval(js_body);
     }
+    js_eval("__run();");   /* timers and 'page loaded' handlers */
     int used = 0, skipped = 0;
     for (int i = 0; i < nimgs; i++) {
         if (check_stop()) { status("Stopped"); return; }

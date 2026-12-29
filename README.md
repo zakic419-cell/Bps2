@@ -45,11 +45,11 @@ A real web browser that runs on a PlayStation 2 as an ELF file.
 ## Screenshots
 
 ```
-![Home page](screenshots/home.jpg)
-![Search](screenshots/search.jpg)
-![Downloading a video](screenshots/download.jpg)
-![Playing the video](screenshots/video.jpg)
-![Wikipedia](screenshots/wikipedia.jpg)
+![Home page](home.jpg)
+![Search](search.jpg)
+![Downloading a video](download.jpg)
+![Playing the video](video.jpg)
+![Wikipedia](wikipedia.jpg)
 ```
 
 ## Known issues
